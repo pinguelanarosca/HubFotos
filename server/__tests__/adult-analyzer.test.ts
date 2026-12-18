@@ -2,9 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import archiver from 'archiver';
 import { startHubServer } from '../../server.ts';
 import { ADULT_TEMP_DIR, AdultAnalysisManager } from '../adult-analyzer.ts';
 import { HubDatabase } from '../db.ts';
@@ -484,6 +486,284 @@ test('ACCEPTANCE: real ONNX CPU inference + ffmpeg on Ubuntu (photo, video, fail
   } finally {
     await new Promise<void>((resolve) => handle.server.close(() => resolve()));
     handle.db.close();
+    await fs.promises.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('auto-resumes interrupted em_andamento job on boot, handles cancel, and upgrades videos for denseVideo with onlyNewOrChanged', async () => {
+  const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'hub-adult-boot-'));
+  const dbPath = path.join(tmpDir, 'boot.sqlite');
+  let db = new HubDatabase(dbPath);
+  try {
+    const acc = db.createLocalTakeoutAccountSlot('retomada@gmail.com', 'Retomada');
+    const folder = path.join(tmpDir, 'media');
+    await fs.promises.mkdir(folder, { recursive: true });
+    await fs.promises.writeFile(path.join(folder, 'v1.mp4'), 'vid1');
+    await fs.promises.writeFile(path.join(folder, 'v2.mp4'), 'vid2');
+    await fs.promises.writeFile(path.join(folder, 'p1.jpg'), 'pic1');
+
+    for (const [id, name, type] of [
+      ['v1', 'v1.mp4', 'video'],
+      ['v2', 'v2.mp4', 'video'],
+      ['p1', 'p1.jpg', 'photo'],
+    ] as const) {
+      db.upsertMediaItem({
+        id,
+        accountSub: acc.sub,
+        origin: 'takeout',
+        originKey: name,
+        takeoutSourceType: 'folder',
+        takeoutSourcePath: folder,
+        takeoutEntryPath: name,
+        name,
+        mimeType: type === 'video' ? 'video/mp4' : 'image/jpeg',
+        mediaType: type,
+        sizeBytes: 4,
+        modifiedTime: '2025-02-01T00:00:00.000Z',
+      });
+    }
+
+    // 1. Simulate crash mid-job: v1 already in 'analisando', job left 'em_andamento'
+    const crashedJob = db.createAdultAnalysisJob({
+      id: 'crashed-job-1',
+      scopeType: 'all',
+      scopeLabel: 'Toda a mídia indexada',
+      accountSub: null,
+      albumOrFolder: null,
+      onlyNewOrChanged: false,
+      denseVideo: false,
+      mediaIds: ['v1', 'p1'],
+      skippedManualCount: 0,
+    });
+    db.markItemAnalyzing('v1');
+    db.close();
+
+    // 2. Boot new manager with autoResumeOnBoot=true -> should heal 'analisando' and finish automatically
+    db = new HubDatabase(dbPath);
+    let seenDenseFlags: boolean[] = [];
+    let manager = new AdultAnalysisManager(db, {
+      autoResumeOnBoot: true,
+      analyzer: async ({ denseVideo }) => {
+        seenDenseFlags.push(Boolean(denseVideo));
+        return {
+          status: 'sem_sinal_detectado',
+          score: 0.01,
+          lowConfidence: false,
+          timestampsSec: [],
+          framesAnalyzed: 1,
+          modelVersion: NUDENET_MODEL_METADATA.version,
+          detectedLabels: [],
+        };
+      },
+    });
+
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline) {
+      const curr = db.getAdultAnalysisJob(crashedJob.id);
+      if (curr?.status === 'concluido') break;
+      await sleep(25);
+    }
+    assert.equal(db.getAdultAnalysisJob(crashedJob.id)?.status, 'concluido');
+    assert.equal(db.getMediaById('v1')?.adultStatus, 'sem_sinal_detectado');
+    assert.equal(db.getMediaById('p1')?.adultStatus, 'sem_sinal_detectado');
+    manager.dispose();
+
+    // 3. denseVideo=true + onlyNewOrChanged=true should pick up v1 (and v2), skipping p1 (already analyzed photo)
+    const denseSelection = db.selectTargetMediaIdsForAdultAnalysis({
+      scopeType: 'all',
+      onlyNewOrChanged: true,
+      denseVideo: true,
+    });
+    assert.deepEqual(new Set(denseSelection.mediaIds), new Set(['v1', 'v2']));
+    assert.equal(denseSelection.skippedUnchangedCount, 1);
+
+    // 4. Test cancelJob mid-flight restores in-flight item out of 'analisando'
+    manager = new AdultAnalysisManager(db, {
+      autoResumeOnBoot: false,
+      analyzer: async () => {
+        await sleep(300);
+        return {
+          status: 'sem_sinal_detectado',
+          score: 0,
+          lowConfidence: false,
+          timestampsSec: [],
+          framesAnalyzed: 1,
+          modelVersion: NUDENET_MODEL_METADATA.version,
+          detectedLabels: [],
+        };
+      },
+    });
+    const job2 = manager.startJob({
+      scopeType: 'selected',
+      mediaIds: ['v2'],
+      onlyNewOrChanged: false,
+      denseVideo: true,
+    });
+    await sleep(30);
+    const canceled = manager.cancelJob(job2.id);
+    assert.equal(canceled.status, 'cancelado');
+    assert.equal(db.getMediaById('v2')?.adultStatus, 'nao_analisado');
+    manager.dispose();
+  } finally {
+    db.close();
+    await fs.promises.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('ACCEPTANCE: real ONNX inference on Takeout ZIP, Drive HTTP stream, and 0-frame video failure leaves zero temp copies', async (t) => {
+  const env = getAdultDetectorEnvironment();
+  if (!env.available) {
+    t.skip(`Ambiente sem modelo/ffmpeg local pronto: ${env.reason}`);
+    return;
+  }
+
+  const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'hub-adult-sources-'));
+  const photoPath = path.join(tmpDir, 'zip_foto.jpg');
+  const drivePhotoPath = path.join(tmpDir, 'drive_foto.jpg');
+  const audioOnlyMp4 = path.join(tmpDir, 'audio_sem_video.mp4');
+  const zipPath = path.join(tmpDir, 'takeout.zip');
+
+  execFileSync(
+    'ffmpeg',
+    ['-hide_banner', '-loglevel', 'error', '-y', '-f', 'lavfi', '-i', 'testsrc=size=320x240:rate=1', '-frames:v', '1', photoPath],
+    { timeout: 10000 },
+  );
+  execFileSync(
+    'ffmpeg',
+    ['-hide_banner', '-loglevel', 'error', '-y', '-f', 'lavfi', '-i', 'color=c=blue:s=320x240', '-frames:v', '1', drivePhotoPath],
+    { timeout: 10000 },
+  );
+  execFileSync(
+    'ffmpeg',
+    ['-hide_banner', '-loglevel', 'error', '-y', '-f', 'lavfi', '-i', 'anullsrc=r=44100:cl=mono', '-t', '1', '-c:a', 'aac', audioOnlyMp4],
+    { timeout: 10000 },
+  );
+
+  await new Promise<void>((resolve, reject) => {
+    const output = fs.createWriteStream(zipPath);
+    const archive = archiver('zip', { zlib: { level: 6 } });
+    output.on('close', () => resolve());
+    archive.on('error', reject);
+    archive.pipe(output);
+    archive.file(photoPath, { name: 'Takeout/Google Fotos/Viagem/zip_foto.jpg' });
+    void archive.finalize();
+  });
+
+  const driveBytes = await fs.promises.readFile(drivePhotoPath);
+  const driveServer = http.createServer((req, res) => {
+    if (req.url === '/drive/v3/files/drive-file-1?alt=media&supportsAllDrives=true') {
+      res.writeHead(200, { 'Content-Type': 'image/jpeg' });
+      res.end(driveBytes);
+      return;
+    }
+    res.writeHead(404);
+    res.end('not found');
+  });
+  await new Promise<void>((resolve) => driveServer.listen(0, '127.0.0.1', () => resolve()));
+  const drivePort = (driveServer.address() as net.AddressInfo).port;
+
+  const dbPath = path.join(tmpDir, 'sources.sqlite');
+  const db = new HubDatabase(dbPath);
+  let manager: AdultAnalysisManager | null = null;
+  try {
+    const oauthAcc = db.upsertOAuthAccount({
+      sub: 'google-sub-drive',
+      email: 'drive@gmail.com',
+      displayName: 'Drive Real',
+      status: 'conectada',
+      statusDetail: null,
+      scopeMode: 'drive.readonly',
+      grantedScopes: 'openid email https://www.googleapis.com/auth/drive.readonly',
+      accessToken: 'fake-access-token',
+      refreshToken: 'fake-refresh-token',
+      tokenExpiresAt: Date.now() + 3600_000,
+    });
+
+    db.upsertMediaItem({
+      id: 'zip-photo-1',
+      accountSub: oauthAcc.sub,
+      origin: 'takeout',
+      originKey: 'Takeout/Google Fotos/Viagem/zip_foto.jpg',
+      takeoutSourceType: 'zip',
+      takeoutSourcePath: zipPath,
+      takeoutEntryPath: 'Takeout/Google Fotos/Viagem/zip_foto.jpg',
+      name: 'zip_foto.jpg',
+      mimeType: 'image/jpeg',
+      mediaType: 'photo',
+      sizeBytes: fs.statSync(photoPath).size,
+      albumOrFolder: 'Viagem',
+    });
+
+    db.upsertMediaItem({
+      id: 'drive-photo-1',
+      accountSub: oauthAcc.sub,
+      origin: 'drive',
+      originKey: 'drive-file-1',
+      driveFileId: 'drive-file-1',
+      name: 'drive_foto.jpg',
+      mimeType: 'image/jpeg',
+      mediaType: 'photo',
+      sizeBytes: driveBytes.length,
+      albumOrFolder: 'Drive Pasta',
+    });
+
+    db.upsertMediaItem({
+      id: 'audio-only-video-1',
+      accountSub: oauthAcc.sub,
+      origin: 'takeout',
+      originKey: 'audio_sem_video.mp4',
+      takeoutSourceType: 'folder',
+      takeoutSourcePath: tmpDir,
+      takeoutEntryPath: 'audio_sem_video.mp4',
+      name: 'audio_sem_video.mp4',
+      mimeType: 'video/mp4',
+      mediaType: 'video',
+      sizeBytes: fs.statSync(audioOnlyMp4).size,
+    });
+
+    const mockDriveFetch: typeof fetch = (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const rewritten = url.replace('https://www.googleapis.com', `http://127.0.0.1:${drivePort}`);
+      return fetch(rewritten, init);
+    };
+
+    manager = new AdultAnalysisManager(db, {
+      autoResumeOnBoot: false,
+      fetchImpl: mockDriveFetch,
+    });
+
+    const job = manager.startJob({
+      scopeType: 'all',
+      onlyNewOrChanged: false,
+      denseVideo: false,
+    });
+    assert.equal(job.totalItems, 3);
+
+    const deadline = Date.now() + 25_000;
+    while (Date.now() < deadline) {
+      const curr = manager.getCurrentOrLatestJob()!;
+      if (curr.status === 'concluido') break;
+      await sleep(100);
+    }
+
+    const done = manager.getCurrentOrLatestJob()!;
+    assert.equal(done.status, 'concluido');
+    assert.equal(done.cleanCount, 2);
+    assert.equal(done.failedCount, 1);
+
+    assert.equal(db.getMediaById('zip-photo-1')?.adultStatus, 'sem_sinal_detectado');
+    assert.equal(db.getMediaById('drive-photo-1')?.adultStatus, 'sem_sinal_detectado');
+    const audioFailed = db.getMediaById('audio-only-video-1');
+    assert.equal(audioFailed?.adultStatus, 'falha_na_analise');
+    assert.ok(Boolean(audioFailed?.adultError));
+
+    if (fs.existsSync(ADULT_TEMP_DIR)) {
+      assert.equal(fs.readdirSync(ADULT_TEMP_DIR).length, 0);
+    }
+  } finally {
+    manager?.dispose();
+    await new Promise<void>((resolve) => driveServer.close(() => resolve()));
+    db.close();
     await fs.promises.rm(tmpDir, { recursive: true, force: true });
   }
 });

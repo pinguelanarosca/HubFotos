@@ -89,7 +89,7 @@ Ao clicar em **Atualizar aplicativo** na interface:
 3. Impede atualizações simultâneas com trava em disco (`.hubfotos/update.lock`).
 4. Verifica alterações locais (`git status` e divergência de histórico); se houver conflito, interrompe e informa os arquivos sem sobrescrever nada.
 5. Em área separada (`.hubfotos/staging/`), baixa o commit exato, instala dependências e gera o build.
-6. Um atualizador independente (`.hubfotos/runner/apply-update.mjs`), que sobrevive ao reinício, troca apenas o código da aplicação (preservando `.env`, `data/` com o SQLite de contas/tokens/índices e mídias), reinicia o serviço automaticamente (via `systemctl --user` ou processo destacado) e valida `/api/health` garantindo que o commit esperado subiu saudável.
+6. Um atualizador independente (`.hubfotos/runner/apply-update.mjs`), que sobrevive ao reinício, troca apenas o código da aplicação (preservando `.env`, `data/` com o SQLite de contas/tokens/índices/mídias e `models/` com o modelo local), reinicia o serviço automaticamente (via `systemctl --user` ou processo destacado) e valida `/api/health` garantindo que o commit esperado subiu saudável.
 7. Se qualquer etapa após a troca falhar, restaura automaticamente a versão anterior e exibe o erro real na tela.
 
 ---

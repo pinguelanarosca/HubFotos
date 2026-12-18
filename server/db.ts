@@ -241,6 +241,10 @@ export class HubDatabase {
         'ALTER TABLE media_items ADD COLUMN adult_manual_override INTEGER NOT NULL DEFAULT 0',
       ],
       ['adult_source_fingerprint', 'ALTER TABLE media_items ADD COLUMN adult_source_fingerprint TEXT'],
+      [
+        'adult_dense_analyzed',
+        'ALTER TABLE media_items ADD COLUMN adult_dense_analyzed INTEGER NOT NULL DEFAULT 0',
+      ],
     ];
     let addedManualOverride = false;
     for (const [col, sql] of alterStatements) {
@@ -950,6 +954,7 @@ export class HubDatabase {
            adult_low_confidence = ?,
            adult_reviewed_at = ?,
            adult_manual_override = ?,
+           adult_dense_analyzed = CASE WHEN ? = 1 THEN 0 ELSE adult_dense_analyzed END,
            adult_error = NULL,
            updated_at = ?
        WHERE id = ?`,
@@ -962,6 +967,7 @@ export class HubDatabase {
           lowConfidence ? 1 : 0,
           isReset ? null : now,
           isReset ? 0 : 1,
+          isReset ? 1 : 0,
           now,
           id,
         );
@@ -999,6 +1005,20 @@ export class HubDatabase {
       .run(now, mediaId);
   }
 
+  public revertJobAnalyzingItemsToPending(jobId: string): void {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `UPDATE media_items
+         SET adult_status = 'nao_analisado',
+             updated_at = ?
+         WHERE adult_status = 'analisando'
+           AND adult_manual_override = 0
+           AND id IN (SELECT media_id FROM adult_analysis_job_items WHERE job_id = ?)`,
+      )
+      .run(now, jobId);
+  }
+
   public saveAutomatedAdultResult(input: {
     mediaId: string;
     status: 'possivel_conteudo_adulto' | 'sem_sinal_detectado' | 'falha_na_analise';
@@ -1008,8 +1028,10 @@ export class HubDatabase {
     timestampsSec: number[];
     error: string | null;
     sourceFingerprint: string;
+    denseVideo?: boolean;
   }): 'saved' | 'skipped_manual' {
     const now = new Date().toISOString();
+    const denseFlag = input.status === 'falha_na_analise' ? 0 : input.denseVideo ? 1 : 0;
     const res = this.db
       .prepare(
         `UPDATE media_items
@@ -1021,6 +1043,7 @@ export class HubDatabase {
              adult_timestamps_json = ?,
              adult_error = ?,
              adult_source_fingerprint = ?,
+             adult_dense_analyzed = ?,
              updated_at = ?
          WHERE id = ? AND adult_manual_override = 0`,
       )
@@ -1033,6 +1056,7 @@ export class HubDatabase {
         JSON.stringify(input.timestampsSec),
         input.error,
         input.sourceFingerprint,
+        denseFlag,
         now,
         input.mediaId,
       );
@@ -1059,6 +1083,7 @@ export class HubDatabase {
     albumOrFolder?: string | null;
     mediaIds?: string[];
     onlyNewOrChanged?: boolean;
+    denseVideo?: boolean;
   }): { mediaIds: string[]; skippedManualCount: number; skippedUnchangedCount: number } {
     const where: string[] = ['1=1'];
     const args: Array<string> = [];
@@ -1086,9 +1111,10 @@ export class HubDatabase {
 
     const rows = this.db
       .prepare(
-        `SELECT id, origin, origin_key, size_bytes, modified_time,
+        `SELECT id, origin, origin_key, media_type, size_bytes, modified_time,
                 takeout_source_path, takeout_entry_path,
-                adult_status, adult_analyzed_at, adult_manual_override, adult_source_fingerprint
+                adult_status, adult_analyzed_at, adult_manual_override,
+                adult_source_fingerprint, adult_dense_analyzed
          FROM media_items
          WHERE ${where.join(' AND ')}
          ORDER BY COALESCE(taken_at, created_time, modified_time, created_at) DESC, name ASC`,
@@ -1126,7 +1152,12 @@ export class HubDatabase {
         const isTerminalAnalyzed =
           (status === 'possivel_conteudo_adulto' || status === 'sem_sinal_detectado') &&
           Boolean(analyzedAt);
-        if (isTerminalAnalyzed && storedFp === currentFp) {
+        const needsDenseVideoUpgrade =
+          Boolean(params.denseVideo) &&
+          String(r['media_type']) === 'video' &&
+          Number(r['adult_dense_analyzed'] ?? 0) !== 1;
+
+        if (isTerminalAnalyzed && storedFp === currentFp && !needsDenseVideoUpgrade) {
           skippedUnchangedCount += 1;
           continue;
         }
@@ -1317,6 +1348,7 @@ export class HubDatabase {
                adult_error = NULL,
                adult_manual_override = 0,
                adult_source_fingerprint = NULL,
+               adult_dense_analyzed = 0,
                adult_reviewed_at = NULL,
                updated_at = ?
            WHERE adult_status != 'nao_analisado'

@@ -188,6 +188,7 @@ export class AdultAnalysisManager {
       albumOrFolder: input.albumOrFolder ?? null,
       mediaIds: input.mediaIds,
       onlyNewOrChanged: Boolean(input.onlyNewOrChanged),
+      denseVideo: Boolean(input.denseVideo),
     });
 
     const scopeLabel = this.buildScopeLabel(input);
@@ -261,6 +262,7 @@ export class AdultAnalysisManager {
     }
     this.cancelRequested = true;
     this.activeAbortController?.abort();
+    this.db.revertJobAnalyzingItemsToPending(jobId);
     const updated = this.db.updateAdultJobState(jobId, {
       status: 'cancelado',
       currentItemId: null,
@@ -418,6 +420,7 @@ export class AdultAnalysisManager {
         timestampsSec: result.timestampsSec,
         error: null,
         sourceFingerprint: fingerprint,
+        denseVideo: item.mediaType === 'video' && job.denseVideo,
       });
 
       if (saved === 'skipped_manual') {
