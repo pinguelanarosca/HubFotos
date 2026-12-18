@@ -1,0 +1,6 @@
+{
+  "name": "Hub de Mídia",
+  "description": "Aplicativo pessoal local em português do Brasil para reunir fotos e vídeos de até nove contas Google via Drive API v3 (somente leitura) e importação local em fluxo do Google Takeout.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
