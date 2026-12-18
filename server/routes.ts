@@ -4,6 +4,7 @@ import type { Request, Response } from 'express';
 import { MAX_GOOGLE_ACCOUNTS, type HubDatabase, type MediaFilterQuery } from './db.ts';
 import { fetchDriveMediaResponse, listDriveFolders, syncDriveAccount } from './drive.ts';
 import {
+  OAUTH_CALLBACK_PATH,
   STATE_COOKIE_NAME,
   buildGoogleAuthorizeUrl,
   consumePendingOAuthState,
@@ -26,6 +27,7 @@ import {
   isSafeArchiveEntryPath,
   openZipEntryStream,
 } from './takeout.ts';
+import { UpdateManager, getUpdateRepoConfig } from './updater.ts';
 import type { AdultStatus, MediaOrigin, MediaType } from './types.ts';
 
 export const ADULT_STATUS_VALUES = new Set<AdultStatus>([
@@ -39,7 +41,23 @@ export function registerRoutes(
   app: import('express').Express,
   db: HubDatabase,
   zipManager = new ZipDownloadManager(),
+  updateManager?: UpdateManager,
+  bindInfo: { port: number; host: string } = { port: 42020, host: '127.0.0.1' },
 ): void {
+  const repoConfig = getUpdateRepoConfig();
+  const activeUpdater =
+    updateManager ??
+    new UpdateManager({
+      appRoot: process.cwd(),
+      repoUrl: repoConfig.repoUrl,
+      branch: repoConfig.branch,
+      port: bindInfo.port,
+      host: bindInfo.host,
+      entryScript: process.argv[1] || path.join(process.cwd(), 'server.ts'),
+      execArgv: process.execArgv,
+      scriptArgs: process.argv.slice(2),
+    });
+
   const isHttpsCookie = (req: Request): boolean => {
     const proto = req.headers['x-forwarded-proto'];
     if (typeof proto === 'string' && proto.includes('https')) return true;
@@ -47,13 +65,31 @@ export function registerRoutes(
     return getAppUrl().startsWith('https://');
   };
 
+  app.get('/api/health', (_req, res) => {
+    res.json({
+      ok: true,
+      commit: activeUpdater.getInstalledCommit(),
+      port: bindInfo.port,
+      host: bindInfo.host,
+      uptimeSec: Math.round(process.uptime()),
+    });
+  });
+
   app.get('/api/environment', (_req, res) => {
     const oauthConfig = getGoogleOAuthConfig();
+    const selfUpdateCheck = activeUpdater.canSelfUpdate();
     res.json({
       oauthConfigured: oauthConfig.configured,
       hasClientSecret: oauthConfig.hasClientSecret,
       redirectUri: oauthConfig.redirectUri,
       appUrl: getAppUrl(),
+      port: bindInfo.port,
+      host: bindInfo.host,
+      installedCommit: activeUpdater.getInstalledCommit(),
+      updateRepoUrl: repoConfig.repoUrl,
+      updateBranch: repoConfig.branch,
+      canSelfUpdate: selfUpdateCheck.allowed,
+      selfUpdateDisabledReason: selfUpdateCheck.reason,
       dbPath: db.dbPath,
       maxAccounts: MAX_GOOGLE_ACCOUNTS,
       localAnalysis: {
@@ -65,6 +101,24 @@ export function registerRoutes(
           'Nenhum modelo biométrico local está instalado neste ambiente. Utilize rótulos manuais de pessoas; nenhuma biometria é enviada pela internet.',
       },
     });
+  });
+
+  app.get('/api/update/status', (_req, res) => {
+    res.json(activeUpdater.getStatus());
+  });
+
+  app.post('/api/update/start', (_req, res) => {
+    try {
+      const status = activeUpdater.startUpdate();
+      res.status(202).json(status);
+    } catch (err) {
+      const code = (err as { code?: string }).code;
+      res.status(code === 'UPDATE_IN_PROGRESS' ? 409 : 500).json({
+        code: code || 'UPDATE_ERROR',
+        error: err instanceof Error ? err.message : 'Erro ao iniciar atualização.',
+        status: activeUpdater.getStatus(),
+      });
+    }
   });
 
   app.get('/api/accounts', (_req, res) => {
@@ -121,7 +175,7 @@ export function registerRoutes(
       httpOnly: true,
       secure: https,
       sameSite: https ? 'none' : 'lax',
-      path: '/auth/callback',
+      path: OAUTH_CALLBACK_PATH,
       maxAge: 10 * 60 * 1000,
     });
 
@@ -137,7 +191,7 @@ export function registerRoutes(
     res.json({ url, redirectUri });
   });
 
-  app.get(['/auth/callback', '/auth/callback/'], async (req, res) => {
+  app.get([OAUTH_CALLBACK_PATH, `${OAUTH_CALLBACK_PATH}/`], async (req, res) => {
     const oauthError = typeof req.query['error'] === 'string' ? req.query['error'] : undefined;
     const code = typeof req.query['code'] === 'string' ? req.query['code'] : undefined;
     const state = typeof req.query['state'] === 'string' ? req.query['state'] : undefined;
@@ -148,7 +202,7 @@ export function registerRoutes(
       httpOnly: true,
       secure: https,
       sameSite: https ? 'none' : 'lax',
-      path: '/auth/callback',
+      path: OAUTH_CALLBACK_PATH,
     });
 
     const pending = consumePendingOAuthState(state, cookieNonce);

@@ -5,6 +5,9 @@ import type { EnvironmentInfo, HomologationItemDTO } from '../types';
 
 interface SetupChecklistViewProps {
   envInfo: EnvironmentInfo | null;
+  updateStatus: import('../types').UpdateStatusDTO | null;
+  onTriggerUpdate: () => void;
+  updating: boolean;
 }
 
 const HOMOLOGATION_STEPS: Array<{ key: string; title: string; detail: string }> = [
@@ -58,7 +61,12 @@ const HOMOLOGATION_STEPS: Array<{ key: string; title: string; detail: string }> 
   },
 ];
 
-export function SetupChecklistView({ envInfo }: SetupChecklistViewProps) {
+export function SetupChecklistView({
+  envInfo,
+  updateStatus,
+  onTriggerUpdate,
+  updating,
+}: SetupChecklistViewProps) {
   const [checklist, setChecklist] = useState<Record<string, HomologationItemDTO>>({});
   const [copied, setCopied] = useState(false);
 
@@ -83,8 +91,8 @@ export function SetupChecklistView({ envInfo }: SetupChecklistViewProps) {
   };
 
   const handleCopyRedirect = async () => {
-    if (!envInfo?.redirectUri) return;
-    await navigator.clipboard.writeText(envInfo.redirectUri);
+    const target = envInfo?.redirectUri || 'http://localhost:42020/oauth/google/callback';
+    await navigator.clipboard.writeText(target);
     setCopied(true);
     window.setTimeout(() => setCopied(false), 2000);
   };
@@ -104,11 +112,21 @@ export function SetupChecklistView({ envInfo }: SetupChecklistViewProps) {
       </div>
 
       <div className="rounded-lg border border-slate-200 bg-white p-6 space-y-4">
-        <h2 className="font-display text-base font-semibold text-slate-900">
-          Estado do ambiente atual
-        </h2>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <h2 className="font-display text-base font-semibold text-slate-900">
+            Estado do ambiente atual e atualização
+          </h2>
+          <button
+            type="button"
+            disabled={updating}
+            onClick={onTriggerUpdate}
+            className="rounded-md border border-slate-300 bg-white px-3.5 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap"
+          >
+            {updating ? 'Atualizando...' : 'Atualizar aplicativo'}
+          </button>
+        </div>
 
-        <dl className="grid gap-3 text-sm sm:grid-cols-2">
+        <dl className="grid gap-3 text-sm sm:grid-cols-3">
           <div className="rounded border border-slate-200 p-3 space-y-1">
             <dt className="text-xs font-medium text-slate-500">Credenciais Google OAuth</dt>
             <dd className="font-medium text-slate-900">
@@ -123,15 +141,23 @@ export function SetupChecklistView({ envInfo }: SetupChecklistViewProps) {
               {envInfo?.dbPath || './data/hub-midia.sqlite'}
             </dd>
           </div>
+          <div className="rounded border border-slate-200 p-3 space-y-1">
+            <dt className="text-xs font-medium text-slate-500">Versão instalada (main)</dt>
+            <dd className="font-mono text-xs text-slate-900 break-all">
+              {(updateStatus?.installedCommit || envInfo?.installedCommit)
+                ? (updateStatus?.installedCommit || envInfo?.installedCommit)!.slice(0, 12)
+                : 'Sem repositório .git local'}
+            </dd>
+          </div>
         </dl>
 
         <div className="space-y-1.5">
           <p className="text-xs font-medium text-slate-700">
-            URI de redirecionamento autorizado para cadastrar no Google Cloud Console:
+            URI de redirecionamento autorizado para cadastrar exatamente no Google Cloud Console:
           </p>
           <div className="flex items-center gap-2">
             <code className="flex-1 rounded border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-900 break-all">
-              {envInfo?.redirectUri || 'http://localhost:3000/auth/callback'}
+              {envInfo?.redirectUri || 'http://localhost:42020/oauth/google/callback'}
             </code>
             <button
               type="button"
@@ -143,9 +169,11 @@ export function SetupChecklistView({ envInfo }: SetupChecklistViewProps) {
             </button>
           </div>
           <p className="text-xs text-slate-500">
-            No Ubuntu local, o callback padrão é <code className="text-slate-700">http://localhost:3000/auth/callback</code>.
-            No preview do AI Studio, o callback usa o domínio <code className="text-slate-700">APP_URL</code> e o
-            sistema de arquivos do contêiner é efêmero.
+            No Ubuntu local, o aplicativo escuta exclusivamente em{' '}
+            <code className="text-slate-700">http://localhost:42020</code> e o callback exato a cadastrar no Google Cloud
+            Console é <code className="text-slate-700">http://localhost:42020/oauth/google/callback</code>. Se a porta{' '}
+            <code className="text-slate-700">42020</code> estiver ocupada, o serviço encerra sem escolher outra porta
+            silenciosamente.
           </p>
         </div>
       </div>
@@ -154,10 +182,10 @@ export function SetupChecklistView({ envInfo }: SetupChecklistViewProps) {
         <div className="rounded-lg border border-slate-200 bg-white p-5 space-y-2">
           <h2 className="font-display text-sm font-semibold text-slate-900">Implementado</h2>
           <ul className="list-disc pl-4 space-y-1 text-xs leading-relaxed text-slate-600">
-            <li>Google OAuth 2.0 com PKCE + state/nonce por conta (até 9 contas por sub).</li>
+            <li>Google OAuth 2.0 com PKCE + state/nonce por conta (até 9 contas por sub) e callback /oauth/google/callback.</li>
             <li>Drive API v3 somente leitura, paginação, filtro por pastas e respeito a canDownload.</li>
             <li>Importação local em fluxo de pastas e ZIPs do Google Takeout com proteção Zip-Slip/Zip-Bomb e JSON auxiliar inequívoco.</li>
-            <li>Galeria sem mocks, filtros combináveis, etiquetas/pessoas manuais e download individual/ZIP em fluxo com cancelamento.</li>
+            <li>Atualização segura via botão "Atualizar aplicativo" com build separado, reinício automático, verificação e rollback sem sudo.</li>
           </ul>
         </div>
 
@@ -165,9 +193,8 @@ export function SetupChecklistView({ envInfo }: SetupChecklistViewProps) {
           <h2 className="font-display text-sm font-semibold text-slate-900">Testado (isolado)</h2>
           <ul className="list-disc pl-4 space-y-1 text-xs leading-relaxed text-slate-600">
             <li>Suíte automatizada via node:test isolada do banco de produção.</li>
-            <li>Regras de SQLite (limite de 9 contas, estados, desconexão isolada, filtros, limpeza de derivados).</li>
-            <li>Protocolo PKCE/state, construção de consulta Drive, importação Takeout (pasta/ZIP, reimportação sem duplicidade, bloqueio traversal).</li>
-            <li>Colisões de nomes no ZIP e relatório de falhas.</li>
+            <li>Regras de SQLite, PKCE/state, consultas Drive, importação Takeout e download ZIP com relatório de falhas.</li>
+            <li>Porta estrita 42020 (erro explícito se ocupada) e atualizador (versão atualizada, conflito local, concorrência, reinício saudável e rollback com preservação de dados).</li>
           </ul>
         </div>
 
@@ -176,7 +203,7 @@ export function SetupChecklistView({ envInfo }: SetupChecklistViewProps) {
             Pendente de configuração / homologação
           </h2>
           <ul className="list-disc pl-4 space-y-1 text-xs leading-relaxed text-slate-600">
-            <li>Cadastro do Client ID / Client Secret e das 9 contas como Test Users no seu Google Cloud Console.</li>
+            <li>Cadastro do Client ID / Client Secret, callback http://localhost:42020/oauth/google/callback e das 9 contas como Test Users no Google Cloud Console.</li>
             <li>Execução real do fluxo OAuth, paginação do Drive e downloads com ao menos 2 contas Google reais no Ubuntu.</li>
             <li>Classificador local de conteúdo adulto e agrupamento facial automático (automação marcada como indisponível até instalação de modelo offline validado).</li>
           </ul>
@@ -185,7 +212,7 @@ export function SetupChecklistView({ envInfo }: SetupChecklistViewProps) {
 
       <div className="rounded-lg border border-slate-200 bg-white p-6 space-y-4">
         <h2 className="font-display text-base font-semibold text-slate-900">
-          Como configurar no Ubuntu e cadastrar as 9 contas como testadoras
+          Como configurar no Ubuntu (porta 42020, sem sudo) e cadastrar as 9 contas como testadoras
         </h2>
         <ol className="list-decimal pl-5 space-y-2 text-xs leading-relaxed text-slate-700">
           <li>
@@ -199,19 +226,24 @@ export function SetupChecklistView({ envInfo }: SetupChecklistViewProps) {
           </li>
           <li>
             Em <strong>Credenciais &gt; Criar credenciais &gt; ID do cliente OAuth</strong> (Aplicativo da Web),
-            adicione <code className="text-slate-900">http://localhost:3000/auth/callback</code> em{' '}
+            adicione exatamente{' '}
+            <code className="text-slate-900">http://localhost:42020/oauth/google/callback</code> em{' '}
             <em>URIs de redirecionamento autorizados</em>.
           </li>
           <li>
-            No seu Ubuntu, copie <code className="text-slate-900">.env.example</code> para{' '}
-            <code className="text-slate-900">.env</code>, preencha{' '}
-            <code className="text-slate-900">GOOGLE_CLIENT_ID</code>,{' '}
-            <code className="text-slate-900">GOOGLE_CLIENT_SECRET</code> e defina{' '}
-            <code className="text-slate-900">HOST=127.0.0.1</code> para manter o app acessível apenas localmente.
+            No seu Ubuntu, clone <code className="text-slate-900">https://github.com/pinguelanarosca/HubFotos.git</code>,
+            copie <code className="text-slate-900">.env.example</code> para{' '}
+            <code className="text-slate-900">.env</code> e preencha{' '}
+            <code className="text-slate-900">GOOGLE_CLIENT_ID</code> e{' '}
+            <code className="text-slate-900">GOOGLE_CLIENT_SECRET</code> (o padrão já usa{' '}
+            <code className="text-slate-900">HOST=127.0.0.1</code> e{' '}
+            <code className="text-slate-900">PORT=42020</code>).
           </li>
           <li>
-            Execute <code className="text-slate-900">npm install &amp;&amp; npm run build &amp;&amp; npm start</code> com
-            Node.js 22+ e acesse <code className="text-slate-900">http://localhost:3000</code>.
+            Execute <code className="text-slate-900">npm install &amp;&amp; npm run build</code> e depois{' '}
+            <code className="text-slate-900">bash scripts/install-ubuntu-service.sh</code> (ou{' '}
+            <code className="text-slate-900">npm start</code>) com Node.js 22+ e acesse{' '}
+            <code className="text-slate-900">http://localhost:42020</code>.
           </li>
         </ol>
       </div>

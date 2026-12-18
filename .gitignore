@@ -1,6 +1,7 @@
 node_modules/
 dist/
 data/
+.hubfotos/
 .env
 .env.local
 .playwright-cli/

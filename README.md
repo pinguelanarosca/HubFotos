@@ -1,21 +1,27 @@
-# Hub de Mídia
+# HubFotos (Hub de Mídia)
 
 Aplicativo pessoal local em português do Brasil para reunir fotos e vídeos de até **9 contas Google** usando:
 
 1. **Google Drive API v3 (somente leitura)** com Google OAuth 2.0 oficial (uma autorização por conta, seletor de contas, PKCE + `state`/`nonce`, identificação por `sub`).
 2. **Importação local em fluxo do Google Takeout** (pastas extraídas ou arquivos `.zip`) vinculando cada lote a uma das 9 contas, sem usar a Photos Library API para listar bibliotecas nem enviar mídias para serviços externos.
+3. **Atualização segura integrada ("Atualizar aplicativo")** consultando o commit mais recente de `main` em `https://github.com/pinguelanarosca/HubFotos`, realizando download e build em área separada, trocando a versão ativa com reinício automático por atualizador independente, verificação de saúde e *rollback* automático em caso de falha.
 
 ---
 
 ## Pré-requisitos no Ubuntu
 
-- **Node.js 22.14+** (testado com Node 22 LTS; usa `node:sqlite` nativo, sem necessidade de compilar addons C++).
-- **npm** (incluso com o Node.js).
+- **Node.js 22.14+** (usa `node:sqlite` nativo e TypeScript nativo, sem compilar addons C++).
+- **npm** e **git**.
 - Navegador moderno local (Chromium/Chrome ou Firefox).
 
 ---
 
-## Configuração do Google Cloud Console (9 contas testadoras)
+## Porta padrão local (`42020`) e callback do Google Cloud
+
+O aplicativo usa **`http://localhost:42020`** (`HOST=127.0.0.1`, `PORT=42020`) como endereço padrão, acessível **apenas no computador local**.
+Se a porta `42020` já estiver ocupada por outro processo, o servidor encerrará com erro explícito (`EADDRINUSE`) e **nunca** escolherá outra porta silenciosamente.
+
+### Configuração do Google Cloud Console (9 contas testadoras)
 
 1. Acesse o [Google Cloud Console](https://console.cloud.google.com/) e crie um projeto pessoal.
 2. Em **APIs e serviços > Biblioteca**, ative apenas a **Google Drive API**.
@@ -29,52 +35,66 @@ Aplicativo pessoal local em português do Brasil para reunir fotos e vídeos de 
    - **Usuários de teste (Test users)**: adicione os e-mails das **até 9 contas Google** que serão conectadas (limite do modo de teste: 100 usuários; tokens de atualização expiram após 7 dias enquanto o app estiver em *Testing*).
 4. Em **Credenciais > Criar credenciais > ID do cliente OAuth**:
    - Tipo: **Aplicativo da Web**.
-   - **URIs de redirecionamento autorizados**:
-     - Para execução local no Ubuntu: `http://localhost:3000/auth/callback`
-     - Se testar também no preview do AI Studio: adicione a URL `<APP_URL>/auth/callback` exibida na aba **Configuração e Aceite**.
+   - **URIs de redirecionamento autorizados** — cadastre **exatamente**:
+     ```
+     http://localhost:42020/oauth/google/callback
+     ```
+     *(Se também testar no preview do AI Studio, cadastre adicionalmente `<APP_URL>/oauth/google/callback` exibido na aba **Configuração e Aceite**).*
 5. Copie o **Client ID** e o **Client Secret** gerados.
 
 ---
 
-## Variáveis de ambiente e execução local no Ubuntu
+## Instalação e execução no Ubuntu (sem `sudo`)
 
-1. Copie `.env.example` para `.env`:
+1. Clone o repositório oficial (necessário para habilitar a atualização automática via Git):
+   ```bash
+   git clone https://github.com/pinguelanarosca/HubFotos.git
+   cd HubFotos
+   ```
+2. Copie `.env.example` para `.env` e preencha suas credenciais:
    ```bash
    cp .env.example .env
    ```
-2. Preencha o `.env` (mantenha o arquivo fora de qualquer repositório público):
    ```env
-   APP_URL="http://localhost:3000"
+   APP_URL="http://localhost:42020"
    HOST="127.0.0.1"
-   PORT="3000"
+   PORT="42020"
    GOOGLE_CLIENT_ID="seu-client-id.apps.googleusercontent.com"
    GOOGLE_CLIENT_SECRET="seu-client-secret"
-   GOOGLE_REDIRECT_URI="http://localhost:3000/auth/callback"
+   GOOGLE_REDIRECT_URI="http://localhost:42020/oauth/google/callback"
    HUB_DB_PATH="./data/hub-midia.sqlite"
-   # Opcional: limite de pastas locais permitidas para importação do Takeout (separadas por :)
-   HUB_LOCAL_IMPORT_ROOTS=""
    ```
-3. Instale as dependências, compile o frontend e inicie apenas localmente:
+3. Instale dependências e gere o build inicial:
    ```bash
    npm install
    npm run build
-   npm start
    ```
-   *(Para desenvolvimento: `npm run dev`)*
-4. Acesse `http://localhost:3000`. Com `HOST="127.0.0.1"`, o aplicativo não é exposto à rede externa nem publicado na internet.
+4. Inicie manualmente **ou** instale como serviço de usuário (`systemd --user`, sem `sudo`):
+   - **Execução direta:** `npm start` e abra `http://localhost:42020`.
+   - **Serviço em segundo plano sem `sudo`:**
+     ```bash
+     bash scripts/install-ubuntu-service.sh
+     ```
+     Isso instala `~/.config/systemd/user/hubfotos.service` ligado apenas em `127.0.0.1:42020`. Para acompanhar logs: `journalctl --user -u hubfotos.service -f`.
 
 ---
 
-## Limites do preview do AI Studio vs Ubuntu local
+## Atualização pelo botão “Atualizar aplicativo”
 
-- **Preview do AI Studio**: executa em contêiner efêmero atrás de proxy HTTPS (`APP_URL` dinâmica). O banco SQLite local e caminhos do disco no contêiner não substituem o armazenamento persistente do seu Ubuntu, e o OAuth só funcionará no preview se a URL `<APP_URL>/auth/callback` estiver cadastrada no Google Cloud Console.
-- **Ubuntu local**: persistência real no arquivo `./data/hub-midia.sqlite`, leitura direta em fluxo das suas pastas/ZIPs do Google Takeout no SSD/HD sem cópias duplicadas e callback padrão `http://localhost:3000/auth/callback`.
+Ao clicar em **Atualizar aplicativo** na interface:
+1. O backend consulta o último commit de `main` em `https://github.com/pinguelanarosca/HubFotos` e compara com a versão instalada.
+2. Se for o mesmo commit, exibe **“Você já está na versão mais recente”** sem reiniciar o serviço.
+3. Impede atualizações simultâneas com trava em disco (`.hubfotos/update.lock`).
+4. Verifica alterações locais (`git status` e divergência de histórico); se houver conflito, interrompe e informa os arquivos sem sobrescrever nada.
+5. Em área separada (`.hubfotos/staging/`), baixa o commit exato, instala dependências e gera o build.
+6. Um atualizador independente (`.hubfotos/runner/apply-update.mjs`), que sobrevive ao reinício, troca apenas o código da aplicação (preservando `.env`, `data/` com o SQLite de contas/tokens/índices e mídias), reinicia o serviço automaticamente (via `systemctl --user` ou processo destacado) e valida `/api/health` garantindo que o commit esperado subiu saudável.
+7. Se qualquer etapa após a troca falhar, restaura automaticamente a versão anterior e exibe o erro real na tela.
 
 ---
 
 ## Testes automatizados isolados
 
-Os testes usam `node:test` com bancos SQLite em memória e diretórios temporários em `/tmp`, sem tocar no índice de produção:
+Os testes usam `node:test` com bancos SQLite em memória/temporários e repositórios Git locais em `/tmp`, sem alterar os dados reais do usuário:
 
 ```bash
 npm test
@@ -85,17 +105,14 @@ npm test
 ## Situação da entrega (separação transparente)
 
 - **Implementado**:
-  - Fluxo Google OAuth 2.0 oficial (PKCE + `state`/`nonce`), seletor de conta, identificação por `sub`, até 9 contas isoladas, estados distintos (`Conectada`, `Configuração ausente`, `Consentimento negado`, `Token expirado`, `Escopo insuficiente`, `Erro de sincronização`, `Somente Takeout`), reconexão e desconexão por conta.
-  - Cliente Drive API v3 somente leitura com paginação (`nextPageToken`), seleção opcional de pastas, respeito a `capabilities.canDownload` e distinção explícita entre `drive.readonly` e `drive.file`.
-  - Importação local em fluxo de pastas e ZIPs do Google Takeout (`yauzl`), proteção contra Zip-Slip e Zip-Bomb, leitura de JSON auxiliar apenas quando há correspondência inequívoca, recuperação de data e álbum, relatório de ignorados/sem metadados e reimportação idempotente.
-  - Galeria sem dados fictícios ou placeholders, filtros combináveis, etiquetas manuais, rótulos manuais de pessoas, revisão manual de conteúdo adulto (que nunca oculta/desfoca/remove), limpeza de dados derivados locais, download individual e ZIP em fluxo (`archiver`) com cancelamento, tratamento de colisões e relatório de falhas.
+  - Fluxo Google OAuth 2.0 oficial (PKCE + `state`/`nonce`, callback `/oauth/google/callback`, até 9 contas isoladas, estados distintos, reconexão e desconexão por conta).
+  - Drive API v3 somente leitura com paginação, seleção de pastas e respeito a `capabilities.canDownload`.
+  - Importação local em fluxo de Google Takeout (`yauzl`), proteção Zip-Slip/Zip-Bomb, JSON auxiliar inequívoco e reimportação idempotente.
+  - Galeria sem mocks, filtros combináveis, etiquetas/pessoas manuais, revisão manual de conteúdo adulto e download individual/ZIP em fluxo com cancelamento e relatório de falhas.
+  - Porta local padrão `42020` (`127.0.0.1`), falha explícita se ocupada, serviço `systemd --user` sem `sudo` e atualizador automático com área de build separada, verificação de saúde e *rollback*.
 - **Testado (em ambiente isolado)**:
-  - Regras do SQLite (limite de 9 contas, promoção de conta local, desconexão isolada, filtros, limpeza de derivados).
-  - PKCE/`state` de uso único e classificação de escopos/erros na validação do Drive.
-  - Construção de queries e paginação simulada da Drive API v3 + `canDownload`.
-  - Importação em fluxo de ZIP do Takeout (JSON inequívoco, ignorados, sem metadados, reimportação sem duplicidade e bloqueio de traversal).
-  - Colisões de nomes no ZIP, cancelamento e relatório de falhas para arquivo ausente.
+  - Regras SQLite, PKCE/`state`, query/paginação Drive simulada, importação Takeout ZIP, download ZIP com colisões/falhas, recusa estrita de porta ocupada e fluxo completo de atualização (já atualizado, conflito local, concorrência, atualização com reinício e verificação de commit, falha de build e falha pós-troca com *rollback* automático e preservação de contas/tokens/SQLite/mídia).
 - **Pendente de configuração / homologação real**:
-  - Inserção das suas credenciais reais do Google Cloud e registro das até 9 contas como *Test users*.
-  - Execução do checklist de homologação (aba **Configuração e Aceite**) com pelo menos 2 contas Google reais no Ubuntu.
-  - Classificação automática local de conteúdo adulto e agrupamento facial local (sinalizados como indisponíveis no app até instalação de modelo offline local validado; nenhuma mídia ou biometria é enviada à internet ou ao Gemini).
+  - Inserção das suas credenciais reais do Google Cloud com o callback `http://localhost:42020/oauth/google/callback` e registro das até 9 contas como *Test users*.
+  - Homologação real com ao menos 2 contas Google conectadas no Ubuntu.
+  - Classificação automática local de conteúdo adulto e agrupamento facial local (automação marcada como indisponível até instalação de modelo offline local validado).

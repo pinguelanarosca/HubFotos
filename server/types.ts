@@ -125,3 +125,38 @@ export interface HomologationItemDTO {
   notes: string;
   updatedAt: string | null;
 }
+
+export type UpdatePhase =
+  | 'idle'
+  | 'checking'
+  | 'up_to_date'
+  | 'conflict'
+  | 'downloading'
+  | 'installing'
+  | 'building'
+  | 'swapping'
+  | 'restarting'
+  | 'verifying'
+  | 'completed'
+  | 'rolling_back'
+  | 'rolled_back'
+  | 'failed';
+
+export interface UpdateStatusDTO {
+  runId: string | null;
+  phase: UpdatePhase;
+  inProgress: boolean;
+  message: string;
+  repoUrl: string;
+  branch: string;
+  installedCommit: string | null;
+  remoteCommit: string | null;
+  previousCommit: string | null;
+  conflictFiles: string[];
+  error: string | null;
+  logs: string[];
+  startedAt: string | null;
+  finishedAt: string | null;
+  updatedAt: string;
+}
+

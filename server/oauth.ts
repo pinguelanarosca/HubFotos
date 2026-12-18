@@ -29,15 +29,18 @@ const globalStore = globalThis as typeof globalThis & {
 
 const pendingStates = (globalStore.__hubPendingOAuthStates ??= new Map<string, PendingOAuthState>());
 
+export const DEFAULT_LOCAL_APP_URL = 'http://localhost:42020';
+export const OAUTH_CALLBACK_PATH = '/oauth/google/callback';
+
 export function getAppUrl(): string {
-  const raw = process.env['APP_URL'] || 'http://localhost:3000';
+  const raw = process.env['APP_URL'] || DEFAULT_LOCAL_APP_URL;
   return raw.replace(/\/+$/, '');
 }
 
 export function getRedirectUri(): string {
   const explicit = process.env['GOOGLE_REDIRECT_URI']?.trim();
   if (explicit) return explicit.replace(/\/+$/, '');
-  return `${getAppUrl()}/auth/callback`;
+  return `${getAppUrl()}${OAUTH_CALLBACK_PATH}`;
 }
 
 export function getGoogleOAuthConfig(): {

@@ -208,3 +208,12 @@ export function saveHomologationItem(
     body: JSON.stringify({ checked, notes }),
   });
 }
+
+export function fetchUpdateStatus(): Promise<import('../types').UpdateStatusDTO> {
+  return requestJson('/api/update/status');
+}
+
+export function startAppUpdate(): Promise<import('../types').UpdateStatusDTO> {
+  return requestJson('/api/update/start', { method: 'POST' });
+}
+

@@ -1,0 +1,18 @@
+[Unit]
+Description=HubFotos (Hub de Mídia) - Servidor Local
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=__APP_DIR__
+EnvironmentFile=-__APP_DIR__/.env
+Environment=NODE_ENV=production
+Environment=HOST=127.0.0.1
+Environment=PORT=42020
+Environment=HUB_SYSTEMD_SERVICE=hubfotos.service
+ExecStart=__NODE_BIN__ __APP_DIR__/server.ts
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=default.target

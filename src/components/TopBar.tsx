@@ -1,3 +1,4 @@
+import { RefreshCw } from 'lucide-react';
 import type { AppView } from '../types';
 
 interface TopBarProps {
@@ -6,6 +7,8 @@ interface TopBarProps {
   accountCount: number;
   maxAccounts: number;
   onConnectAccount: () => void;
+  onTriggerUpdate: () => void;
+  updating: boolean;
 }
 
 export function TopBar({
@@ -14,6 +17,8 @@ export function TopBar({
   accountCount,
   maxAccounts,
   onConnectAccount,
+  onTriggerUpdate,
+  updating,
 }: TopBarProps) {
   const navItems: Array<{ id: AppView; label: string }> = [
     { id: 'galeria', label: 'Galeria' },
@@ -33,11 +38,20 @@ export function TopBar({
           Hub de Mídia
         </button>
 
-        <div className="shrink-0 lg:order-3">
+        <div className="flex items-center gap-2 shrink-0 lg:order-3">
+          <button
+            type="button"
+            disabled={updating}
+            onClick={onTriggerUpdate}
+            className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-3 py-2 text-xs sm:text-sm font-medium text-slate-800 transition-colors hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-60 whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${updating ? 'animate-spin' : ''}`} aria-hidden="true" />
+            {updating ? 'Atualizando...' : 'Atualizar aplicativo'}
+          </button>
           <button
             type="button"
             onClick={onConnectAccount}
-            className="rounded-md bg-slate-900 px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-slate-800 whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700"
+            className="rounded-md bg-slate-900 px-3.5 sm:px-4 py-2 text-xs sm:text-sm font-medium text-white transition-colors hover:bg-slate-800 whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700"
           >
             Conectar conta
           </button>
