@@ -49,9 +49,9 @@ const HOMOLOGATION_STEPS: Array<{ key: string; title: string; detail: string }> 
   },
   {
     key: '07_filtros_anotacoes',
-    title: '7. Testar filtros combinados, etiquetas manuais, pessoas e revisão adulta',
+    title: '7. Testar análise automática local de conteúdo adulto e revisão manual',
     detail:
-      'Combinar conta, origem, tipo, intervalo de datas, álbum, etiqueta, pessoa e estado de revisão; verificar que sinalizações não escondem nem desfocam nada.',
+      'Executar lote em foto, vídeo e caso de falha; conferir estados distintos, tempos aproximados em vídeo, filtro sem marcação manual, persistência pós-reinício e prioridade da revisão manual.',
   },
   {
     key: '08_download_individual_e_zip',
@@ -185,6 +185,7 @@ export function SetupChecklistView({
             <li>Google OAuth 2.0 com PKCE + state/nonce por conta (até 9 contas por sub) e callback /oauth/google/callback.</li>
             <li>Drive API v3 somente leitura, paginação, filtro por pastas e respeito a canDownload.</li>
             <li>Importação local em fluxo de pastas e ZIPs do Google Takeout com proteção Zip-Slip/Zip-Bomb e JSON auxiliar inequívoco.</li>
+            <li>Detecção automática local de nudez em CPU (NudeNet 320n ONNX + ffmpeg/ffprobe) em lote com pausa, cancelamento, retomada pós-reinício e prioridade de revisão manual.</li>
             <li>Atualização segura via botão "Atualizar aplicativo" com build separado, reinício automático, verificação e rollback sem sudo.</li>
           </ul>
         </div>
@@ -194,6 +195,7 @@ export function SetupChecklistView({
           <ul className="list-disc pl-4 space-y-1 text-xs leading-relaxed text-slate-600">
             <li>Suíte automatizada via node:test isolada do banco de produção.</li>
             <li>Regras de SQLite, PKCE/state, consultas Drive, importação Takeout e download ZIP com relatório de falhas.</li>
+            <li>Inferência real ONNX + ffmpeg em CPU no Ubuntu (foto, vídeo e caso de falha), preservação da revisão manual e persistência pós-reinício.</li>
             <li>Porta estrita 42020 (erro explícito se ocupada) e atualizador (versão atualizada, conflito local, concorrência, reinício saudável e rollback com preservação de dados).</li>
           </ul>
         </div>
@@ -205,7 +207,7 @@ export function SetupChecklistView({
           <ul className="list-disc pl-4 space-y-1 text-xs leading-relaxed text-slate-600">
             <li>Cadastro do Client ID / Client Secret, callback http://localhost:42020/oauth/google/callback e das 9 contas como Test Users no Google Cloud Console.</li>
             <li>Execução real do fluxo OAuth, paginação do Drive e downloads com ao menos 2 contas Google reais no Ubuntu.</li>
-            <li>Classificador local de conteúdo adulto e agrupamento facial automático (automação marcada como indisponível até instalação de modelo offline validado).</li>
+            <li>Agrupamento facial automático local (permanece manual; nenhuma biometria é enviada pela internet).</li>
           </ul>
         </div>
       </div>

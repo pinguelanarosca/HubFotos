@@ -4,6 +4,9 @@ import { DatabaseSync } from 'node:sqlite';
 import type {
   AccountRecord,
   AccountStatus,
+  AdultAnalysisJobDTO,
+  AdultAnalysisScope,
+  AdultJobStatus,
   AdultStatus,
   DriveScopeMode,
   HomologationItemDTO,
@@ -181,7 +184,78 @@ export class HubDatabase {
         notes TEXT NOT NULL DEFAULT '',
         updated_at TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS adult_analysis_jobs (
+        id TEXT PRIMARY KEY,
+        scope_type TEXT NOT NULL,
+        scope_label TEXT NOT NULL,
+        account_sub TEXT,
+        album_or_folder TEXT,
+        only_new_or_changed INTEGER NOT NULL DEFAULT 0,
+        dense_video INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL,
+        total_items INTEGER NOT NULL DEFAULT 0,
+        processed_count INTEGER NOT NULL DEFAULT 0,
+        flagged_count INTEGER NOT NULL DEFAULT 0,
+        clean_count INTEGER NOT NULL DEFAULT 0,
+        failed_count INTEGER NOT NULL DEFAULT 0,
+        skipped_manual_count INTEGER NOT NULL DEFAULT 0,
+        current_item_id TEXT,
+        current_item_name TEXT,
+        error_message TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        finished_at TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS adult_analysis_job_items (
+        job_id TEXT NOT NULL REFERENCES adult_analysis_jobs(id) ON DELETE CASCADE,
+        media_id TEXT NOT NULL REFERENCES media_items(id) ON DELETE CASCADE,
+        position INTEGER NOT NULL,
+        item_state TEXT NOT NULL DEFAULT 'pendente',
+        last_error TEXT,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (job_id, media_id)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_adult_job_items_state
+        ON adult_analysis_job_items(job_id, item_state, position);
     `);
+
+    const cols = new Set(
+      (this.db.prepare('PRAGMA table_info(media_items)').all() as Array<{ name: string }>).map(
+        (c) => c.name,
+      ),
+    );
+    const alterStatements: Array<[string, string]> = [
+      ['adult_score', 'ALTER TABLE media_items ADD COLUMN adult_score REAL'],
+      ['adult_model_version', 'ALTER TABLE media_items ADD COLUMN adult_model_version TEXT'],
+      ['adult_analyzed_at', 'ALTER TABLE media_items ADD COLUMN adult_analyzed_at TEXT'],
+      [
+        'adult_timestamps_json',
+        "ALTER TABLE media_items ADD COLUMN adult_timestamps_json TEXT NOT NULL DEFAULT '[]'",
+      ],
+      ['adult_error', 'ALTER TABLE media_items ADD COLUMN adult_error TEXT'],
+      [
+        'adult_manual_override',
+        'ALTER TABLE media_items ADD COLUMN adult_manual_override INTEGER NOT NULL DEFAULT 0',
+      ],
+      ['adult_source_fingerprint', 'ALTER TABLE media_items ADD COLUMN adult_source_fingerprint TEXT'],
+    ];
+    let addedManualOverride = false;
+    for (const [col, sql] of alterStatements) {
+      if (!cols.has(col)) {
+        this.db.exec(sql);
+        if (col === 'adult_manual_override') {
+          addedManualOverride = true;
+        }
+      }
+    }
+    if (addedManualOverride) {
+      this.db.exec(
+        "UPDATE media_items SET adult_manual_override = 1 WHERE adult_reviewed_at IS NOT NULL OR adult_status = 'revisado_manualmente'",
+      );
+    }
   }
 
   public close(): void {
@@ -869,21 +943,362 @@ export class HubDatabase {
   ): void {
     if (mediaIds.length === 0) return;
     const now = new Date().toISOString();
+    const isReset = adultStatus === 'nao_analisado';
     const stmt = this.db.prepare(
       `UPDATE media_items
-       SET adult_status = ?, adult_low_confidence = ?, adult_reviewed_at = ?, updated_at = ?
+       SET adult_status = ?,
+           adult_low_confidence = ?,
+           adult_reviewed_at = ?,
+           adult_manual_override = ?,
+           adult_error = NULL,
+           updated_at = ?
        WHERE id = ?`,
     );
     this.db.exec('BEGIN');
     try {
       for (const id of mediaIds) {
-        stmt.run(adultStatus, lowConfidence ? 1 : 0, now, now, id);
+        stmt.run(
+          adultStatus,
+          lowConfidence ? 1 : 0,
+          isReset ? null : now,
+          isReset ? 0 : 1,
+          now,
+          id,
+        );
       }
       this.db.exec('COMMIT');
     } catch (err) {
       this.db.exec('ROLLBACK');
       throw err;
     }
+  }
+
+  public markItemAnalyzing(mediaId: string): boolean {
+    const now = new Date().toISOString();
+    const res = this.db
+      .prepare(
+        `UPDATE media_items
+         SET adult_status = 'analisando',
+             adult_error = NULL,
+             updated_at = ?
+         WHERE id = ? AND adult_manual_override = 0`,
+      )
+      .run(now, mediaId);
+    return Number(res.changes) > 0;
+  }
+
+  public revertAnalyzingToPending(mediaId: string): void {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `UPDATE media_items
+         SET adult_status = 'nao_analisado',
+             updated_at = ?
+         WHERE id = ? AND adult_status = 'analisando' AND adult_manual_override = 0`,
+      )
+      .run(now, mediaId);
+  }
+
+  public saveAutomatedAdultResult(input: {
+    mediaId: string;
+    status: 'possivel_conteudo_adulto' | 'sem_sinal_detectado' | 'falha_na_analise';
+    score: number | null;
+    lowConfidence: boolean;
+    modelVersion: string | null;
+    timestampsSec: number[];
+    error: string | null;
+    sourceFingerprint: string;
+  }): 'saved' | 'skipped_manual' {
+    const now = new Date().toISOString();
+    const res = this.db
+      .prepare(
+        `UPDATE media_items
+         SET adult_status = ?,
+             adult_low_confidence = ?,
+             adult_score = ?,
+             adult_model_version = ?,
+             adult_analyzed_at = ?,
+             adult_timestamps_json = ?,
+             adult_error = ?,
+             adult_source_fingerprint = ?,
+             updated_at = ?
+         WHERE id = ? AND adult_manual_override = 0`,
+      )
+      .run(
+        input.status,
+        input.lowConfidence ? 1 : 0,
+        input.score,
+        input.modelVersion,
+        now,
+        JSON.stringify(input.timestampsSec),
+        input.error,
+        input.sourceFingerprint,
+        now,
+        input.mediaId,
+      );
+    return Number(res.changes) > 0 ? 'saved' : 'skipped_manual';
+  }
+
+  public computeMediaFingerprint(item: Pick<
+    MediaItemDTO,
+    'origin' | 'originKey' | 'sizeBytes' | 'modifiedTime' | 'takeoutSourcePath' | 'takeoutEntryPath'
+  >): string {
+    return [
+      item.origin,
+      item.originKey,
+      item.sizeBytes ?? '',
+      item.modifiedTime ?? '',
+      item.takeoutSourcePath ?? '',
+      item.takeoutEntryPath ?? '',
+    ].join('|');
+  }
+
+  public selectTargetMediaIdsForAdultAnalysis(params: {
+    scopeType: AdultAnalysisScope;
+    accountSub?: string | null;
+    albumOrFolder?: string | null;
+    mediaIds?: string[];
+    onlyNewOrChanged?: boolean;
+  }): { mediaIds: string[]; skippedManualCount: number; skippedUnchangedCount: number } {
+    const where: string[] = ['1=1'];
+    const args: Array<string> = [];
+
+    if (params.scopeType === 'selected') {
+      const cleanIds = Array.from(new Set((params.mediaIds ?? []).filter(Boolean)));
+      if (cleanIds.length === 0) {
+        return { mediaIds: [], skippedManualCount: 0, skippedUnchangedCount: 0 };
+      }
+      where.push(`id IN (${cleanIds.map(() => '?').join(',')})`);
+      args.push(...cleanIds);
+    } else if (params.scopeType === 'account') {
+      if (!params.accountSub) {
+        return { mediaIds: [], skippedManualCount: 0, skippedUnchangedCount: 0 };
+      }
+      where.push('account_sub = ?');
+      args.push(params.accountSub);
+    } else if (params.scopeType === 'folder') {
+      if (!params.albumOrFolder) {
+        return { mediaIds: [], skippedManualCount: 0, skippedUnchangedCount: 0 };
+      }
+      where.push('album_or_folder = ?');
+      args.push(params.albumOrFolder);
+    }
+
+    const rows = this.db
+      .prepare(
+        `SELECT id, origin, origin_key, size_bytes, modified_time,
+                takeout_source_path, takeout_entry_path,
+                adult_status, adult_analyzed_at, adult_manual_override, adult_source_fingerprint
+         FROM media_items
+         WHERE ${where.join(' AND ')}
+         ORDER BY COALESCE(taken_at, created_time, modified_time, created_at) DESC, name ASC`,
+      )
+      .all(...args) as Array<Record<string, unknown>>;
+
+    const eligible: string[] = [];
+    let skippedManualCount = 0;
+    let skippedUnchangedCount = 0;
+
+    for (const r of rows) {
+      if (Number(r['adult_manual_override'] ?? 0) === 1) {
+        skippedManualCount += 1;
+        continue;
+      }
+      if (params.onlyNewOrChanged) {
+        const status = String(r['adult_status'] || 'nao_analisado');
+        const analyzedAt = r['adult_analyzed_at'] ? String(r['adult_analyzed_at']) : null;
+        const storedFp = r['adult_source_fingerprint']
+          ? String(r['adult_source_fingerprint'])
+          : null;
+        const currentFp = this.computeMediaFingerprint({
+          origin: r['origin'] as MediaOrigin,
+          originKey: String(r['origin_key']),
+          sizeBytes:
+            r['size_bytes'] !== null && r['size_bytes'] !== undefined
+              ? Number(r['size_bytes'])
+              : null,
+          modifiedTime: r['modified_time'] ? String(r['modified_time']) : null,
+          takeoutSourcePath: r['takeout_source_path']
+            ? String(r['takeout_source_path'])
+            : null,
+          takeoutEntryPath: r['takeout_entry_path'] ? String(r['takeout_entry_path']) : null,
+        });
+        const isTerminalAnalyzed =
+          (status === 'possivel_conteudo_adulto' || status === 'sem_sinal_detectado') &&
+          Boolean(analyzedAt);
+        if (isTerminalAnalyzed && storedFp === currentFp) {
+          skippedUnchangedCount += 1;
+          continue;
+        }
+      }
+      eligible.push(String(r['id']));
+    }
+    return { mediaIds: eligible, skippedManualCount, skippedUnchangedCount };
+  }
+
+  public createAdultAnalysisJob(input: {
+    id: string;
+    scopeType: AdultAnalysisScope;
+    scopeLabel: string;
+    accountSub: string | null;
+    albumOrFolder: string | null;
+    onlyNewOrChanged: boolean;
+    denseVideo: boolean;
+    mediaIds: string[];
+    skippedManualCount: number;
+  }): AdultAnalysisJobDTO {
+    const now = new Date().toISOString();
+    const status: AdultJobStatus = input.mediaIds.length === 0 ? 'concluido' : 'em_andamento';
+    const finishedAt = input.mediaIds.length === 0 ? now : null;
+
+    this.db.exec('BEGIN');
+    try {
+      this.db
+        .prepare(
+          `INSERT INTO adult_analysis_jobs (
+            id, scope_type, scope_label, account_sub, album_or_folder,
+            only_new_or_changed, dense_video, status, total_items,
+            processed_count, flagged_count, clean_count, failed_count, skipped_manual_count,
+            current_item_id, current_item_name, error_message, created_at, updated_at, finished_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, ?, NULL, NULL, NULL, ?, ?, ?)`,
+        )
+        .run(
+          input.id,
+          input.scopeType,
+          input.scopeLabel,
+          input.accountSub,
+          input.albumOrFolder,
+          input.onlyNewOrChanged ? 1 : 0,
+          input.denseVideo ? 1 : 0,
+          status,
+          input.mediaIds.length,
+          input.skippedManualCount,
+          now,
+          now,
+          finishedAt,
+        );
+
+      const itemStmt = this.db.prepare(
+        `INSERT INTO adult_analysis_job_items (job_id, media_id, position, item_state, last_error, updated_at)
+         VALUES (?, ?, ?, 'pendente', NULL, ?)`,
+      );
+      input.mediaIds.forEach((mediaId, idx) => {
+        itemStmt.run(input.id, mediaId, idx, now);
+      });
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+    return this.getAdultAnalysisJob(input.id)!;
+  }
+
+  public getAdultAnalysisJob(jobId: string): AdultAnalysisJobDTO | null {
+    const row = this.db
+      .prepare('SELECT * FROM adult_analysis_jobs WHERE id = ? LIMIT 1')
+      .get(jobId) as Record<string, unknown> | undefined;
+    return row ? this.mapAdultJobRow(row) : null;
+  }
+
+  public getLatestAdultAnalysisJob(): AdultAnalysisJobDTO | null {
+    const row = this.db
+      .prepare('SELECT * FROM adult_analysis_jobs ORDER BY created_at DESC LIMIT 1')
+      .get() as Record<string, unknown> | undefined;
+    return row ? this.mapAdultJobRow(row) : null;
+  }
+
+  public getActiveOrPausedAdultAnalysisJob(): AdultAnalysisJobDTO | null {
+    const row = this.db
+      .prepare(
+        "SELECT * FROM adult_analysis_jobs WHERE status IN ('em_andamento', 'pausado', 'aguardando') ORDER BY created_at DESC LIMIT 1",
+      )
+      .get() as Record<string, unknown> | undefined;
+    return row ? this.mapAdultJobRow(row) : null;
+  }
+
+  public getNextPendingJobItem(jobId: string): { mediaId: string; position: number } | null {
+    const row = this.db
+      .prepare(
+        "SELECT media_id, position FROM adult_analysis_job_items WHERE job_id = ? AND item_state = 'pendente' ORDER BY position ASC LIMIT 1",
+      )
+      .get(jobId) as { media_id: string; position: number } | undefined;
+    return row ? { mediaId: row.media_id, position: row.position } : null;
+  }
+
+  public updateAdultJobState(
+    jobId: string,
+    patch: {
+      status?: AdultJobStatus;
+      currentItemId?: string | null;
+      currentItemName?: string | null;
+      errorMessage?: string | null;
+      finishedAt?: string | null;
+      incProcessed?: number;
+      incFlagged?: number;
+      incClean?: number;
+      incFailed?: number;
+      incSkippedManual?: number;
+    },
+  ): AdultAnalysisJobDTO | null {
+    const existing = this.getAdultAnalysisJob(jobId);
+    if (!existing) return null;
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `UPDATE adult_analysis_jobs
+         SET status = ?,
+             current_item_id = ?,
+             current_item_name = ?,
+             error_message = ?,
+             finished_at = ?,
+             processed_count = processed_count + ?,
+             flagged_count = flagged_count + ?,
+             clean_count = clean_count + ?,
+             failed_count = failed_count + ?,
+             skipped_manual_count = skipped_manual_count + ?,
+             updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(
+        patch.status ?? existing.status,
+        patch.currentItemId !== undefined ? patch.currentItemId : existing.currentItemId,
+        patch.currentItemName !== undefined ? patch.currentItemName : existing.currentItemName,
+        patch.errorMessage !== undefined ? patch.errorMessage : existing.errorMessage,
+        patch.finishedAt !== undefined ? patch.finishedAt : existing.finishedAt,
+        patch.incProcessed ?? 0,
+        patch.incFlagged ?? 0,
+        patch.incClean ?? 0,
+        patch.incFailed ?? 0,
+        patch.incSkippedManual ?? 0,
+        now,
+        jobId,
+      );
+    return this.getAdultAnalysisJob(jobId);
+  }
+
+  public markJobItemDone(
+    jobId: string,
+    mediaId: string,
+    itemState: 'concluido' | 'erro' | 'ignorado',
+    lastError: string | null = null,
+  ): void {
+    this.db
+      .prepare(
+        `UPDATE adult_analysis_job_items
+         SET item_state = ?, last_error = ?, updated_at = ?
+         WHERE job_id = ? AND media_id = ?`,
+      )
+      .run(itemState, lastError, new Date().toISOString(), jobId, mediaId);
+  }
+
+  public healInterruptedAdultAnalysisOnBoot(): AdultAnalysisJobDTO | null {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        "UPDATE media_items SET adult_status = 'nao_analisado', updated_at = ? WHERE adult_status = 'analisando' AND adult_manual_override = 0",
+      )
+      .run(now);
+    return this.getActiveOrPausedAdultAnalysisJob();
   }
 
   public wipeDerivedLocalData(): { deletedPeopleCount: number; resetAdultCount: number } {
@@ -895,9 +1310,19 @@ export class HubDatabase {
           `UPDATE media_items
            SET adult_status = 'nao_analisado',
                adult_low_confidence = 0,
+               adult_score = NULL,
+               adult_model_version = NULL,
+               adult_analyzed_at = NULL,
+               adult_timestamps_json = '[]',
+               adult_error = NULL,
+               adult_manual_override = 0,
+               adult_source_fingerprint = NULL,
                adult_reviewed_at = NULL,
                updated_at = ?
-           WHERE adult_status != 'nao_analisado' OR adult_low_confidence != 0`,
+           WHERE adult_status != 'nao_analisado'
+              OR adult_low_confidence != 0
+              OR adult_analyzed_at IS NOT NULL
+              OR adult_manual_override != 0`,
         )
         .run(new Date().toISOString());
       this.db.exec('COMMIT');
@@ -1039,11 +1464,48 @@ export class HubDatabase {
       metadataStatus: (row['metadata_status'] as MetadataStatus) || 'ok',
       adultStatus: (row['adult_status'] as AdultStatus) || 'nao_analisado',
       adultLowConfidence: Boolean(row['adult_low_confidence']),
+      adultScore:
+        row['adult_score'] !== null && row['adult_score'] !== undefined
+          ? Number(row['adult_score'])
+          : null,
+      adultModelVersion: row['adult_model_version'] ? String(row['adult_model_version']) : null,
+      adultAnalyzedAt: row['adult_analyzed_at'] ? String(row['adult_analyzed_at']) : null,
+      adultTimestampsSec: safeJsonParse<number[]>(
+        String(row['adult_timestamps_json'] ?? '[]'),
+        [],
+      ),
+      adultError: row['adult_error'] ? String(row['adult_error']) : null,
+      adultManualOverride: Boolean(row['adult_manual_override']),
       adultReviewedAt: row['adult_reviewed_at'] ? String(row['adult_reviewed_at']) : null,
       tags,
       people,
       createdAt: String(row['created_at']),
       updatedAt: String(row['updated_at']),
+    };
+  }
+
+  private mapAdultJobRow(row: Record<string, unknown>): AdultAnalysisJobDTO {
+    return {
+      id: String(row['id']),
+      scopeType: row['scope_type'] as AdultAnalysisScope,
+      scopeLabel: String(row['scope_label']),
+      accountSub: row['account_sub'] ? String(row['account_sub']) : null,
+      albumOrFolder: row['album_or_folder'] ? String(row['album_or_folder']) : null,
+      onlyNewOrChanged: Boolean(row['only_new_or_changed']),
+      denseVideo: Boolean(row['dense_video']),
+      status: row['status'] as AdultJobStatus,
+      totalItems: Number(row['total_items'] ?? 0),
+      processedCount: Number(row['processed_count'] ?? 0),
+      flaggedCount: Number(row['flagged_count'] ?? 0),
+      cleanCount: Number(row['clean_count'] ?? 0),
+      failedCount: Number(row['failed_count'] ?? 0),
+      skippedManualCount: Number(row['skipped_manual_count'] ?? 0),
+      currentItemId: row['current_item_id'] ? String(row['current_item_id']) : null,
+      currentItemName: row['current_item_name'] ? String(row['current_item_name']) : null,
+      errorMessage: row['error_message'] ? String(row['error_message']) : null,
+      createdAt: String(row['created_at']),
+      updatedAt: String(row['updated_at']),
+      finishedAt: row['finished_at'] ? String(row['finished_at']) : null,
     };
   }
 }

@@ -17,6 +17,7 @@ const IGNORED_GIT_STATUS_PREFIXES = [
   'dist/',
   'node_modules/',
   '.playwright-cli/',
+  'models/',
 ];
 
 export interface UpdaterRuntimeConfig {

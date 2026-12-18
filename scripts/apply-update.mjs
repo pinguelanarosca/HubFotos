@@ -10,6 +10,7 @@ const PRESERVED_ROOT_ENTRIES = new Set([
   '.env.local',
   '.hubfotos',
   '.playwright-cli',
+  'models',
 ]);
 
 function sleep(ms) {

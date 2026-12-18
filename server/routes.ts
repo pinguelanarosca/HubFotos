@@ -27,12 +27,25 @@ import {
   isSafeArchiveEntryPath,
   openZipEntryStream,
 } from './takeout.ts';
+import { AdultAnalysisManager } from './adult-analyzer.ts';
+import { getAdultDetectorEnvironment } from './nudenet.ts';
 import { UpdateManager, getUpdateRepoConfig } from './updater.ts';
-import type { AdultStatus, MediaOrigin, MediaType } from './types.ts';
+import type { AdultAnalysisScope, AdultStatus, MediaOrigin, MediaType } from './types.ts';
 
 export const ADULT_STATUS_VALUES = new Set<AdultStatus>([
   'nao_analisado',
+  'analisando',
   'possivel_conteudo_adulto',
+  'sem_sinal_detectado',
+  'falha_na_analise',
+  'nao_sinalizado',
+  'revisado_manualmente',
+]);
+
+export const MANUAL_ADULT_STATUS_VALUES = new Set<AdultStatus>([
+  'nao_analisado',
+  'possivel_conteudo_adulto',
+  'sem_sinal_detectado',
   'nao_sinalizado',
   'revisado_manualmente',
 ]);
@@ -43,7 +56,9 @@ export function registerRoutes(
   zipManager = new ZipDownloadManager(),
   updateManager?: UpdateManager,
   bindInfo: { port: number; host: string } = { port: 42020, host: '127.0.0.1' },
+  adultManager?: AdultAnalysisManager,
 ): void {
+  const activeAdultManager = adultManager ?? new AdultAnalysisManager(db);
   const repoConfig = getUpdateRepoConfig();
   const activeUpdater =
     updateManager ??
@@ -78,6 +93,7 @@ export function registerRoutes(
   app.get('/api/environment', (_req, res) => {
     const oauthConfig = getGoogleOAuthConfig();
     const selfUpdateCheck = activeUpdater.canSelfUpdate();
+    const adultEnv = getAdultDetectorEnvironment();
     res.json({
       oauthConfigured: oauthConfig.configured,
       hasClientSecret: oauthConfig.hasClientSecret,
@@ -93,9 +109,9 @@ export function registerRoutes(
       dbPath: db.dbPath,
       maxAccounts: MAX_GOOGLE_ACCOUNTS,
       localAnalysis: {
-        adultClassifierAvailable: false,
-        adultClassifierReason:
-          'Nenhum classificador local offline validado (ex.: modelo ONNX/NSFW local) está instalado neste ambiente. Use revisão manual e filtros; nenhuma mídia é enviada ao Gemini ou a serviços externos.',
+        adultClassifierAvailable: adultEnv.available,
+        adultClassifierReason: adultEnv.reason,
+        adultModelMetadata: adultEnv.metadata,
         faceGroupingAvailable: false,
         faceGroupingReason:
           'Nenhum modelo biométrico local está instalado neste ambiente. Utilize rótulos manuais de pessoas; nenhuma biometria é enviada pela internet.',
@@ -502,12 +518,98 @@ export function registerRoutes(
       : [];
     const adultStatus = req.body?.adultStatus as AdultStatus;
     const lowConfidence = Boolean(req.body?.lowConfidence);
-    if (!ADULT_STATUS_VALUES.has(adultStatus)) {
-      res.status(400).json({ error: 'Estado de classificação inválido.' });
+    if (!MANUAL_ADULT_STATUS_VALUES.has(adultStatus)) {
+      res.status(400).json({ error: 'Estado de classificação manual inválido.' });
       return;
     }
     db.updateAdultStatus(mediaIds, adultStatus, lowConfidence);
     res.json({ ok: true });
+  });
+
+  app.get('/api/adult-analysis/status', (_req, res) => {
+    res.json({
+      env: getAdultDetectorEnvironment(),
+      job: activeAdultManager.getCurrentOrLatestJob(),
+    });
+  });
+
+  app.post('/api/adult-analysis/jobs', (req, res) => {
+    const scopeType = req.body?.scopeType as AdultAnalysisScope;
+    if (!['selected', 'folder', 'account', 'all'].includes(scopeType)) {
+      res.status(400).json({ error: 'Escopo de análise inválido.' });
+      return;
+    }
+    const accountSub = typeof req.body?.accountSub === 'string' ? req.body.accountSub : null;
+    const albumOrFolder =
+      typeof req.body?.albumOrFolder === 'string' ? req.body.albumOrFolder : null;
+    const mediaIds = Array.isArray(req.body?.mediaIds)
+      ? req.body.mediaIds.filter((id: unknown): id is string => typeof id === 'string')
+      : [];
+    const onlyNewOrChanged = Boolean(req.body?.onlyNewOrChanged);
+    const denseVideo = Boolean(req.body?.denseVideo);
+
+    if (scopeType === 'selected' && mediaIds.length === 0) {
+      res.status(400).json({ error: 'Selecione ao menos uma mídia para analisar.' });
+      return;
+    }
+    if (scopeType === 'account' && !accountSub) {
+      res.status(400).json({ error: 'Escolha a conta Google para analisar.' });
+      return;
+    }
+    if (scopeType === 'folder' && !albumOrFolder) {
+      res.status(400).json({ error: 'Escolha a pasta ou álbum para analisar.' });
+      return;
+    }
+
+    try {
+      const job = activeAdultManager.startJob({
+        scopeType,
+        accountSub,
+        albumOrFolder,
+        mediaIds,
+        onlyNewOrChanged,
+        denseVideo,
+      });
+      res.status(202).json({ job });
+    } catch (err) {
+      const statusCode = (err as { statusCode?: number }).statusCode || 400;
+      res.status(statusCode).json({
+        error: err instanceof Error ? err.message : 'Erro ao iniciar análise automática.',
+      });
+    }
+  });
+
+  app.post('/api/adult-analysis/jobs/:id/pause', (req, res) => {
+    try {
+      const job = activeAdultManager.pauseJob(req.params.id);
+      res.json({ job });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Erro ao pausar análise.',
+      });
+    }
+  });
+
+  app.post('/api/adult-analysis/jobs/:id/resume', (req, res) => {
+    try {
+      const job = activeAdultManager.resumeJob(req.params.id);
+      res.json({ job });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Erro ao retomar análise.',
+      });
+    }
+  });
+
+  app.post('/api/adult-analysis/jobs/:id/cancel', (req, res) => {
+    try {
+      const job = activeAdultManager.cancelJob(req.params.id);
+      res.json({ job });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Erro ao cancelar análise.',
+      });
+    }
   });
 
   app.post('/api/local-analysis/wipe', (_req, res) => {

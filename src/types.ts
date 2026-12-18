@@ -13,9 +13,44 @@ export type MediaType = 'photo' | 'video';
 export type MetadataStatus = 'ok' | 'sem_metadados' | 'ambiguo';
 export type AdultStatus =
   | 'nao_analisado'
+  | 'analisando'
   | 'possivel_conteudo_adulto'
+  | 'sem_sinal_detectado'
+  | 'falha_na_analise'
   | 'nao_sinalizado'
   | 'revisado_manualmente';
+
+export type AdultAnalysisScope = 'selected' | 'folder' | 'account' | 'all';
+export type AdultJobStatus =
+  | 'aguardando'
+  | 'em_andamento'
+  | 'pausado'
+  | 'concluido'
+  | 'cancelado'
+  | 'erro';
+
+export interface AdultAnalysisJobDTO {
+  id: string;
+  scopeType: AdultAnalysisScope;
+  scopeLabel: string;
+  accountSub: string | null;
+  albumOrFolder: string | null;
+  onlyNewOrChanged: boolean;
+  denseVideo: boolean;
+  status: AdultJobStatus;
+  totalItems: number;
+  processedCount: number;
+  flaggedCount: number;
+  cleanCount: number;
+  failedCount: number;
+  skippedManualCount: number;
+  currentItemId: string | null;
+  currentItemName: string | null;
+  errorMessage: string | null;
+  createdAt: string;
+  updatedAt: string;
+  finishedAt: string | null;
+}
 
 export interface SelectedDriveFolder {
   id: string;
@@ -59,6 +94,14 @@ export interface EnvironmentInfo {
   localAnalysis: {
     adultClassifierAvailable: boolean;
     adultClassifierReason: string;
+    adultModelMetadata?: {
+      name: string;
+      version: string;
+      origin: string;
+      license: string;
+      runtime: string;
+      limitations: string;
+    };
     faceGroupingAvailable: boolean;
     faceGroupingReason: string;
   };
@@ -116,6 +159,12 @@ export interface MediaItemDTO {
   metadataStatus: MetadataStatus;
   adultStatus: AdultStatus;
   adultLowConfidence: boolean;
+  adultScore: number | null;
+  adultModelVersion: string | null;
+  adultAnalyzedAt: string | null;
+  adultTimestampsSec: number[];
+  adultError: string | null;
+  adultManualOverride: boolean;
   adultReviewedAt: string | null;
   tags: string[];
   people: string[];

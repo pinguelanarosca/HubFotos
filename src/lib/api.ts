@@ -217,3 +217,55 @@ export function startAppUpdate(): Promise<import('../types').UpdateStatusDTO> {
   return requestJson('/api/update/start', { method: 'POST' });
 }
 
+export function fetchAdultAnalysisStatus(): Promise<{
+  env: {
+    available: boolean;
+    reason: string;
+    modelPath: string;
+    modelPresent: boolean;
+    ffmpegAvailable: boolean;
+    ffprobeAvailable: boolean;
+  };
+  job: import('../types').AdultAnalysisJobDTO | null;
+}> {
+  return requestJson('/api/adult-analysis/status');
+}
+
+export function startAdultAnalysisJob(input: {
+  scopeType: import('../types').AdultAnalysisScope;
+  accountSub?: string | null;
+  albumOrFolder?: string | null;
+  mediaIds?: string[];
+  onlyNewOrChanged?: boolean;
+  denseVideo?: boolean;
+}): Promise<{ job: import('../types').AdultAnalysisJobDTO }> {
+  return requestJson('/api/adult-analysis/jobs', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
+export function pauseAdultAnalysisJob(
+  jobId: string,
+): Promise<{ job: import('../types').AdultAnalysisJobDTO }> {
+  return requestJson(`/api/adult-analysis/jobs/${encodeURIComponent(jobId)}/pause`, {
+    method: 'POST',
+  });
+}
+
+export function resumeAdultAnalysisJob(
+  jobId: string,
+): Promise<{ job: import('../types').AdultAnalysisJobDTO }> {
+  return requestJson(`/api/adult-analysis/jobs/${encodeURIComponent(jobId)}/resume`, {
+    method: 'POST',
+  });
+}
+
+export function cancelAdultAnalysisJob(
+  jobId: string,
+): Promise<{ job: import('../types').AdultAnalysisJobDTO }> {
+  return requestJson(`/api/adult-analysis/jobs/${encodeURIComponent(jobId)}/cancel`, {
+    method: 'POST',
+  });
+}
+

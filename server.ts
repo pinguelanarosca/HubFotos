@@ -4,6 +4,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import cookieParser from 'cookie-parser';
 import express from 'express';
+import { AdultAnalysisManager } from './server/adult-analyzer.ts';
 import { HubDatabase } from './server/db.ts';
 import { ZipDownloadManager } from './server/download.ts';
 import { registerRoutes } from './server/routes.ts';
@@ -60,6 +61,7 @@ export async function startHubServer(options?: {
   app.use(cookieParser());
 
   const db = new HubDatabase(options?.dbPath);
+  const adultManager = new AdultAnalysisManager(db);
   const repoCfg = getUpdateRepoConfig();
   const updateManager = new UpdateManager({
     appRoot,
@@ -72,7 +74,7 @@ export async function startHubServer(options?: {
     scriptArgs: process.argv.slice(2),
   });
 
-  registerRoutes(app, db, new ZipDownloadManager(), updateManager, { port, host });
+  registerRoutes(app, db, new ZipDownloadManager(), updateManager, { port, host }, adultManager);
 
   const useVite = options?.enableVite ?? process.env['NODE_ENV'] !== 'production';
   if (useVite) {
@@ -105,6 +107,10 @@ export async function startHubServer(options?: {
       }
       reject(err);
     });
+  });
+
+  server.once('close', () => {
+    adultManager.dispose();
   });
 
   return { app, server, db, updateManager, port, host };

@@ -4,23 +4,34 @@ import {
   Download,
   Film,
   Image as ImageIcon,
+  Pause,
+  Play,
+  ScanSearch,
   Square,
+  SquareX,
   Trash2,
   X,
 } from 'lucide-react';
 import {
   addMediaPeople,
   addMediaTags,
+  cancelAdultAnalysisJob,
   cancelZipSession,
   createZipSession,
+  fetchAdultAnalysisStatus,
   fetchMedia,
+  pauseAdultAnalysisJob,
   removeMediaPerson,
   removeMediaTag,
+  resumeAdultAnalysisJob,
+  startAdultAnalysisJob,
   updateMediaAdultStatus,
   wipeDerivedLocalData,
 } from '../lib/api';
 import type {
   AccountDTO,
+  AdultAnalysisJobDTO,
+  AdultAnalysisScope,
   AdultStatus,
   EnvironmentInfo,
   MediaFiltersState,
@@ -50,10 +61,20 @@ const EMPTY_FILTERS: MediaFiltersState = {
 
 const ADULT_STATUS_LABELS: Record<AdultStatus, string> = {
   nao_analisado: 'Não analisado',
+  analisando: 'Analisando...',
   possivel_conteudo_adulto: 'Possível conteúdo adulto',
+  sem_sinal_detectado: 'Sem sinal detectado',
+  falha_na_analise: 'Falha na análise',
   nao_sinalizado: 'Não sinalizado',
   revisado_manualmente: 'Revisado manualmente',
 };
+
+function formatSecondsPt(sec: number): string {
+  const s = Math.max(0, Math.round(sec));
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  return `${String(m).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
+}
 
 function formatBytes(bytes: number | null): string {
   if (bytes === null || bytes === undefined) return 'Tamanho desconhecido';
@@ -101,6 +122,16 @@ export function GalleryView({
   const [zipSession, setZipSession] = useState<ZipSessionDTO | null>(null);
   const eventSourceRef = useRef<EventSource | null>(null);
 
+  const [showAdultPanel, setShowAdultPanel] = useState(false);
+  const [adultScope, setAdultScope] = useState<AdultAnalysisScope>('all');
+  const [adultAccountSub, setAdultAccountSub] = useState('');
+  const [adultFolder, setAdultFolder] = useState('');
+  const [adultOnlyNew, setAdultOnlyNew] = useState(true);
+  const [adultDenseVideo, setAdultDenseVideo] = useState(false);
+  const [adultJob, setAdultJob] = useState<AdultAnalysisJobDTO | null>(null);
+  const [dismissedJobId, setDismissedJobId] = useState<string | null>(null);
+  const [startingAdultJob, setStartingAdultJob] = useState(false);
+
   const loadGallery = useCallback(
     async (targetOffset = offset) => {
       setLoading(true);
@@ -132,6 +163,40 @@ export function GalleryView({
   useEffect(() => {
     void loadGallery(offset);
   }, [loadGallery, offset]);
+
+  const refreshAdultJobStatus = useCallback(async () => {
+    try {
+      const res = await fetchAdultAnalysisStatus();
+      setAdultJob(res.job);
+    } catch {
+      // ignore background poll error
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshAdultJobStatus();
+  }, [refreshAdultJobStatus]);
+
+  useEffect(() => {
+    if (!adultJob || adultJob.status !== 'em_andamento') return;
+    const pollTimer = window.setInterval(() => {
+      void fetchAdultAnalysisStatus()
+        .then((res) => {
+          setAdultJob(res.job);
+          if (!res.job || res.job.status !== 'em_andamento') {
+            void loadGallery(offset);
+          }
+        })
+        .catch(() => {});
+    }, 1000);
+    const galleryTimer = window.setInterval(() => {
+      void loadGallery(offset);
+    }, 3000);
+    return () => {
+      window.clearInterval(pollTimer);
+      window.clearInterval(galleryTimer);
+    };
+  }, [adultJob?.id, adultJob?.status, loadGallery, offset]);
 
   useEffect(() => {
     return () => {
@@ -305,6 +370,97 @@ export function GalleryView({
     }
   };
 
+  const handleOpenAdultPanel = () => {
+    if (!showAdultPanel) {
+      if (selectedIds.size > 0) setAdultScope('selected');
+      else if (filters.albumOrFolder) {
+        setAdultScope('folder');
+        setAdultFolder(filters.albumOrFolder);
+      } else if (filters.accountSub) {
+        setAdultScope('account');
+        setAdultAccountSub(filters.accountSub);
+      } else {
+        setAdultScope('all');
+      }
+      if (!adultAccountSub && accounts.length > 0) {
+        setAdultAccountSub(accounts[0]!.sub);
+      }
+      if (!adultFolder && filterOptions.albums.length > 0) {
+        setAdultFolder(filterOptions.albums[0]!);
+      }
+    }
+    setShowAdultPanel((v) => !v);
+  };
+
+  const handleStartAdultJob = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setFeedback(null);
+    setStartingAdultJob(true);
+    try {
+      const res = await startAdultAnalysisJob({
+        scopeType: adultScope,
+        accountSub: adultScope === 'account' ? adultAccountSub : null,
+        albumOrFolder: adultScope === 'folder' ? adultFolder : null,
+        mediaIds: adultScope === 'selected' ? Array.from(selectedIds) : undefined,
+        onlyNewOrChanged: adultOnlyNew,
+        denseVideo: adultDenseVideo,
+      });
+      setDismissedJobId(null);
+      setAdultJob(res.job);
+      setShowAdultPanel(false);
+      await loadGallery(offset);
+    } catch (err) {
+      setFeedback({
+        kind: 'err',
+        text: err instanceof Error ? err.message : 'Erro ao iniciar análise automática.',
+      });
+    } finally {
+      setStartingAdultJob(false);
+    }
+  };
+
+  const handlePauseAdultJob = async () => {
+    if (!adultJob) return;
+    try {
+      const res = await pauseAdultAnalysisJob(adultJob.id);
+      setAdultJob(res.job);
+      await loadGallery(offset);
+    } catch (err) {
+      setFeedback({
+        kind: 'err',
+        text: err instanceof Error ? err.message : 'Erro ao pausar lote.',
+      });
+    }
+  };
+
+  const handleResumeAdultJob = async () => {
+    if (!adultJob) return;
+    try {
+      const res = await resumeAdultAnalysisJob(adultJob.id);
+      setDismissedJobId(null);
+      setAdultJob(res.job);
+    } catch (err) {
+      setFeedback({
+        kind: 'err',
+        text: err instanceof Error ? err.message : 'Erro ao retomar lote.',
+      });
+    }
+  };
+
+  const handleCancelAdultJob = async () => {
+    if (!adultJob) return;
+    try {
+      const res = await cancelAdultAnalysisJob(adultJob.id);
+      setAdultJob(res.job);
+      await loadGallery(offset);
+    } catch (err) {
+      setFeedback({
+        kind: 'err',
+        text: err instanceof Error ? err.message : 'Erro ao cancelar lote.',
+      });
+    }
+  };
+
   if (loading && totalInLibrary === 0 && items.length === 0) {
     return (
       <section className="mx-auto max-w-2xl py-16 text-center">
@@ -361,6 +517,14 @@ export function GalleryView({
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
+            onClick={handleOpenAdultPanel}
+            className="inline-flex items-center gap-1.5 rounded-md bg-slate-900 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-slate-800 whitespace-nowrap"
+          >
+            <ScanSearch className="h-3.5 w-3.5" aria-hidden="true" />
+            Analisar conteúdo adulto
+          </button>
+          <button
+            type="button"
             onClick={selectAllOnPage}
             className="rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
           >
@@ -384,7 +548,7 @@ export function GalleryView({
           <p>
             <strong className="font-semibold text-slate-800">Classificação local de conteúdo adulto:</strong>{' '}
             {envInfo.localAnalysis.adultClassifierAvailable
-              ? 'Disponível localmente.'
+              ? 'Disponível localmente (CPU offline).'
               : 'Automação indisponível neste ambiente.'}{' '}
             {envInfo.localAnalysis.adultClassifierReason}
           </p>
@@ -392,6 +556,214 @@ export function GalleryView({
             <strong className="font-semibold text-slate-800">Pessoas / agrupamento facial local:</strong>{' '}
             {envInfo.localAnalysis.faceGroupingReason}
           </p>
+        </div>
+      )}
+
+      {showAdultPanel && (
+        <form
+          onSubmit={handleStartAdultJob}
+          className="rounded-lg border border-slate-300 bg-white p-5 space-y-4"
+        >
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <h2 className="font-display text-sm font-semibold text-slate-900">
+                Analisar conteúdo adulto (processamento local em CPU)
+              </h2>
+              <p className="mt-0.5 text-xs text-slate-600">
+                Analisa mídia do Drive sob demanda (token já autorizado) e Takeout diretamente da pasta ou ZIP sem
+                gravar cópias permanentes nem enviar arquivos a APIs externas. Revisões manuais têm prioridade e nunca
+                são sobrescritas.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowAdultPanel(false)}
+              className="text-xs font-medium text-slate-600 hover:text-slate-900"
+            >
+              Fechar
+            </button>
+          </div>
+
+          <div className="grid gap-3 md:grid-cols-2">
+            <label className="space-y-1 text-xs font-medium text-slate-700">
+              <span>Escopo do lote</span>
+              <select
+                value={adultScope}
+                onChange={(e) => setAdultScope(e.target.value as AdultAnalysisScope)}
+                className="w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-sm text-slate-900"
+              >
+                <option value="all">Toda a mídia indexada ({totalInLibrary})</option>
+                <option value="selected">Itens selecionados ({selectedIds.size})</option>
+                <option value="account">Uma conta Google</option>
+                <option value="folder">Uma pasta / álbum</option>
+              </select>
+            </label>
+
+            {adultScope === 'account' && (
+              <label className="space-y-1 text-xs font-medium text-slate-700">
+                <span>Conta alvo</span>
+                <select
+                  value={adultAccountSub}
+                  onChange={(e) => setAdultAccountSub(e.target.value)}
+                  className="w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-sm text-slate-900"
+                >
+                  <option value="">Selecione a conta...</option>
+                  {accounts.map((acc) => (
+                    <option key={acc.sub} value={acc.sub}>
+                      {acc.email} ({acc.mediaCount})
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
+
+            {adultScope === 'folder' && (
+              <label className="space-y-1 text-xs font-medium text-slate-700">
+                <span>Pasta ou álbum</span>
+                <select
+                  value={adultFolder}
+                  onChange={(e) => setAdultFolder(e.target.value)}
+                  className="w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-sm text-slate-900"
+                >
+                  <option value="">Selecione a pasta/álbum...</option>
+                  {filterOptions.albums.map((alb) => (
+                    <option key={alb} value={alb}>
+                      {alb}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-5 text-xs text-slate-700">
+            <label className="flex items-center gap-2">
+              <input
+                type="checkbox"
+                checked={adultOnlyNew}
+                onChange={(e) => setAdultOnlyNew(e.target.checked)}
+              />
+              <span>Analisar apenas itens novos, alterados ou com falha</span>
+            </label>
+            <label className="flex items-center gap-2">
+              <input
+                type="checkbox"
+                checked={adultDenseVideo}
+                onChange={(e) => setAdultDenseVideo(e.target.checked)}
+              />
+              <span>Reanálise mais densa em vídeos (amostragem a cada ~1,5s até 45 quadros)</span>
+            </label>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 pt-3">
+            <p className="text-xs text-slate-500">
+              {envInfo?.localAnalysis.adultModelMetadata
+                ? `${envInfo.localAnalysis.adultModelMetadata.name} (${envInfo.localAnalysis.adultModelMetadata.version}, licença ${envInfo.localAnalysis.adultModelMetadata.license}) · `
+                : ''}
+              Um detector de nudez não cobre todo tipo de conteúdo adulto e a amostragem pode deixar passar cenas
+              curtas.
+            </p>
+            <button
+              type="submit"
+              disabled={
+                startingAdultJob ||
+                !envInfo?.localAnalysis.adultClassifierAvailable ||
+                (adultScope === 'selected' && selectedIds.size === 0) ||
+                (adultScope === 'account' && !adultAccountSub) ||
+                (adultScope === 'folder' && !adultFolder)
+              }
+              className="rounded-md bg-slate-900 px-4 py-1.5 text-xs font-medium text-white hover:bg-slate-800 disabled:cursor-not-allowed disabled:bg-slate-300 whitespace-nowrap"
+            >
+              {startingAdultJob ? 'Iniciando lote...' : 'Iniciar análise em lote'}
+            </button>
+          </div>
+        </form>
+      )}
+
+      {adultJob && adultJob.id !== dismissedJobId && (
+        <div className="rounded-lg border border-slate-300 bg-white p-4 space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="space-y-0.5">
+              <p className="text-sm font-semibold text-slate-900 tabular-nums">
+                Análise automática ({adultJob.scopeLabel}): {adultJob.processedCount}/{adultJob.totalItems} item(ns)
+                {adultJob.denseVideo ? ' · Vídeo denso' : ''}
+                {adultJob.onlyNewOrChanged ? ' · Apenas novos/alterados' : ''}
+              </p>
+              <p className="text-xs text-slate-600 tabular-nums">
+                Estado:{' '}
+                <strong className="font-medium text-slate-800">
+                  {adultJob.status === 'em_andamento'
+                    ? `Analisando ${adultJob.currentItemName || '...'}`
+                    : adultJob.status === 'pausado'
+                      ? 'Pausado (retomável após reinício)'
+                      : adultJob.status === 'concluido'
+                        ? 'Concluído'
+                        : adultJob.status === 'cancelado'
+                          ? 'Cancelado'
+                          : adultJob.status === 'erro'
+                            ? `Erro: ${adultJob.errorMessage || 'falha desconhecida'}`
+                            : 'Aguardando'}
+                </strong>{' '}
+                · Possível conteúdo adulto: {adultJob.flaggedCount} · Sem sinal: {adultJob.cleanCount} · Falhas:{' '}
+                {adultJob.failedCount} · Revisão manual preservada: {adultJob.skippedManualCount}
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {adultJob.status === 'em_andamento' && (
+                <button
+                  type="button"
+                  onClick={handlePauseAdultJob}
+                  className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                >
+                  <Pause className="h-3.5 w-3.5" aria-hidden="true" />
+                  Pausar
+                </button>
+              )}
+              {adultJob.status === 'pausado' && (
+                <button
+                  type="button"
+                  onClick={handleResumeAdultJob}
+                  className="inline-flex items-center gap-1 rounded-md bg-slate-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-slate-800"
+                >
+                  <Play className="h-3.5 w-3.5" aria-hidden="true" />
+                  Retomar
+                </button>
+              )}
+              {(adultJob.status === 'em_andamento' || adultJob.status === 'pausado') && (
+                <button
+                  type="button"
+                  onClick={handleCancelAdultJob}
+                  className="inline-flex items-center gap-1 rounded-md border border-red-300 px-3 py-1.5 text-xs font-medium text-red-700 hover:bg-red-50"
+                >
+                  <SquareX className="h-3.5 w-3.5" aria-hidden="true" />
+                  Cancelar
+                </button>
+              )}
+              {adultJob.status !== 'em_andamento' && adultJob.status !== 'pausado' && (
+                <button
+                  type="button"
+                  onClick={() => setDismissedJobId(adultJob.id)}
+                  className="rounded-md border border-slate-300 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                >
+                  Fechar resumo
+                </button>
+              )}
+            </div>
+          </div>
+
+          {adultJob.totalItems > 0 && (
+            <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-100">
+              <div
+                className="h-full bg-slate-900 transition-all"
+                style={{
+                  width: `${Math.min(
+                    100,
+                    Math.round((adultJob.processedCount / adultJob.totalItems) * 100),
+                  )}%`,
+                }}
+              />
+            </div>
+          )}
         </div>
       )}
 
@@ -546,9 +918,12 @@ export function GalleryView({
             >
               <option value="">Todos os estados</option>
               <option value="nao_analisado">Não analisado</option>
+              <option value="analisando">Analisando</option>
               <option value="possivel_conteudo_adulto">Possível conteúdo adulto</option>
-              <option value="nao_sinalizado">Não sinalizado</option>
+              <option value="sem_sinal_detectado">Sem sinal detectado</option>
+              <option value="falha_na_analise">Falha na análise</option>
               <option value="revisado_manualmente">Revisado manualmente</option>
+              <option value="nao_sinalizado">Não sinalizado (manual)</option>
               <option value="baixa_confianca">Confiança baixa</option>
             </select>
           </label>
@@ -632,10 +1007,11 @@ export function GalleryView({
                 onChange={(e) => setBulkAdultStatus(e.target.value as AdultStatus)}
                 className="min-w-0 flex-1 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900"
               >
-                <option value="nao_analisado">Não analisado</option>
-                <option value="possivel_conteudo_adulto">Possível conteúdo adulto</option>
-                <option value="nao_sinalizado">Não sinalizado</option>
                 <option value="revisado_manualmente">Revisado manualmente</option>
+                <option value="possivel_conteudo_adulto">Possível conteúdo adulto</option>
+                <option value="sem_sinal_detectado">Sem sinal detectado</option>
+                <option value="nao_sinalizado">Não sinalizado</option>
+                <option value="nao_analisado">Redefinir (Não analisado)</option>
               </select>
               <label className="flex items-center gap-1 text-xs text-slate-700 whitespace-nowrap">
                 <input
@@ -800,10 +1176,30 @@ export function GalleryView({
                     {item.albumOrFolder && (
                       <p className="truncate text-xs text-slate-600">Álbum/Pasta: {item.albumOrFolder}</p>
                     )}
-                    <p className="text-xs text-slate-600">
-                      Revisão: {ADULT_STATUS_LABELS[item.adultStatus]}
-                      {item.adultLowConfidence ? ' (confiança baixa)' : ''}
+                    <p
+                      className={`text-xs ${
+                        item.adultStatus === 'possivel_conteudo_adulto'
+                          ? 'font-semibold text-amber-800'
+                          : item.adultStatus === 'falha_na_analise'
+                            ? 'font-medium text-red-700'
+                            : 'text-slate-600'
+                      }`}
+                    >
+                      Conteúdo adulto: {ADULT_STATUS_LABELS[item.adultStatus]}
+                      {item.adultScore !== null ? ` (${item.adultScore.toFixed(2)})` : ''}
+                      {item.adultLowConfidence ? ' · confiança baixa' : ''}
+                      {item.adultManualOverride ? ' · revisão manual protegida' : ''}
                     </p>
+                    {item.mediaType === 'video' && item.adultTimestampsSec.length > 0 && (
+                      <p className="text-xs text-amber-800 tabular-nums">
+                        Tempos aprox.: {item.adultTimestampsSec.map(formatSecondsPt).join(', ')}
+                      </p>
+                    )}
+                    {item.adultStatus === 'falha_na_analise' && item.adultError && (
+                      <p className="truncate text-xs text-red-700" title={item.adultError}>
+                        Motivo: {item.adultError}
+                      </p>
+                    )}
                     {(item.tags.length > 0 || item.people.length > 0) && (
                       <p className="truncate text-xs text-slate-500">
                         {[
@@ -1081,17 +1477,57 @@ function MediaDetailModal({
 
             <div className="space-y-2 border-t border-slate-100 pt-3">
               <h3 className="text-xs font-semibold text-slate-800">
-                Revisão de conteúdo adulto (não oculta nem apaga)
+                Detecção automática e revisão manual (não oculta nem apaga)
               </h3>
+              <dl className="space-y-1 rounded border border-slate-200 bg-slate-50 p-2.5 text-xs text-slate-700 tabular-nums">
+                <div>
+                  <dt className="inline font-medium text-slate-900">Estado atual: </dt>
+                  <dd className="inline">
+                    {ADULT_STATUS_LABELS[item.adultStatus]}
+                    {item.adultManualOverride ? ' (revisão manual protegida)' : ''}
+                  </dd>
+                </div>
+                {item.adultScore !== null && (
+                  <div>
+                    <dt className="inline font-medium text-slate-900">Pontuação máxima: </dt>
+                    <dd className="inline">{item.adultScore.toFixed(4)}</dd>
+                  </div>
+                )}
+                {item.adultModelVersion && (
+                  <div>
+                    <dt className="inline font-medium text-slate-900">Modelo local: </dt>
+                    <dd className="inline">{item.adultModelVersion}</dd>
+                  </div>
+                )}
+                {item.adultAnalyzedAt && (
+                  <div>
+                    <dt className="inline font-medium text-slate-900">Data da análise: </dt>
+                    <dd className="inline">{new Date(item.adultAnalyzedAt).toLocaleString('pt-BR')}</dd>
+                  </div>
+                )}
+                {item.mediaType === 'video' && item.adultTimestampsSec.length > 0 && (
+                  <div>
+                    <dt className="inline font-medium text-slate-900">Tempos aproximados: </dt>
+                    <dd className="inline">{item.adultTimestampsSec.map(formatSecondsPt).join(', ')}</dd>
+                  </div>
+                )}
+                {item.adultError && (
+                  <div className="text-red-700">
+                    <dt className="inline font-medium">Falha na análise: </dt>
+                    <dd className="inline break-words">{item.adultError}</dd>
+                  </div>
+                )}
+              </dl>
               <select
                 value={adultStatus}
                 onChange={(e) => setAdultStatus(e.target.value as AdultStatus)}
                 className="w-full rounded border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900"
               >
-                <option value="nao_analisado">Não analisado</option>
-                <option value="possivel_conteudo_adulto">Possível conteúdo adulto</option>
-                <option value="nao_sinalizado">Não sinalizado</option>
                 <option value="revisado_manualmente">Revisado manualmente</option>
+                <option value="possivel_conteudo_adulto">Possível conteúdo adulto</option>
+                <option value="sem_sinal_detectado">Sem sinal detectado</option>
+                <option value="nao_sinalizado">Não sinalizado</option>
+                <option value="nao_analisado">Redefinir (Não analisado)</option>
               </select>
               <label className="flex items-center gap-2 text-xs text-slate-700">
                 <input
@@ -1101,6 +1537,10 @@ function MediaDetailModal({
                 />
                 Marcar confiança baixa
               </label>
+              <p className="text-[11px] text-slate-500">
+                Salvar uma revisão manual bloqueia sobrescrita automática futura até que seja redefinida para Não
+                analisado.
+              </p>
               <button
                 type="button"
                 onClick={async () => {
@@ -1109,7 +1549,7 @@ function MediaDetailModal({
                 }}
                 className="rounded border border-slate-300 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-100"
               >
-                Salvar revisão
+                Salvar revisão manual
               </button>
             </div>
           </div>
